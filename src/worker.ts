@@ -3,16 +3,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
+  buildFlutterRunArgs,
   buildRestartCommand,
   buildServiceExtensionCommand,
   classifyFileChange,
   classifyFlutterLog,
   formatAgentFixPrompt,
+  formatTargetLabel,
+  hasDartMainFunction,
+  isFlutterPubspec,
   parseDevicesJson,
   parseMachineLine,
+  sortFlutterTargets,
   type FlutterDeviceOption,
   type FlutterLogEntry,
   type FlutterSessionState,
+  type FlutterTargetOption,
 } from './flutterMachine';
 
 interface OrcaWorkspaceContext {
@@ -49,6 +55,9 @@ const session: FlutterSessionState = {
   status: 'idle',
   appId: null,
   deviceId: 'auto',
+  targetId: '.::lib/main.dart',
+  projectDir: '.',
+  targetFile: 'lib/main.dart',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -62,6 +71,7 @@ const session: FlutterSessionState = {
 
 let logs: FlutterLogEntry[] = [];
 let devices: FlutterDeviceOption[] = [];
+let targets: FlutterTargetOption[] = [];
 
 function toJsonSafe<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -69,7 +79,7 @@ function toJsonSafe<T>(value: T): T {
 
 function broadcastState(orca: OrcaWorkerContext) {
   try {
-    orca.panels.post?.('flutter.state', toJsonSafe({ session, logs, devices }));
+    orca.panels.post?.('flutter.state', toJsonSafe({ session, logs, devices, targets }));
   } catch {
     // Ignore when no panel listener is attached yet
   }
@@ -106,6 +116,135 @@ async function resolveWorkspacePath(
   }
 
   return { root, branch, terminalId };
+}
+
+const IGNORED_WORKSPACE_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.dart_tool',
+  'build',
+  'ios',
+  'android',
+  'macos',
+  'linux',
+  'windows',
+  'web',
+  '.symlinks',
+  '.fvm',
+  '.orca',
+  'dist',
+]);
+
+function collectDartEntrypoints(projectAbsDir: string, projectDirRel: string): FlutterTargetOption[] {
+  const libDir = path.join(projectAbsDir, 'lib');
+  if (!fs.existsSync(libDir)) return [];
+
+  const found: FlutterTargetOption[] = [];
+  const walkLib = (dir: string, depth: number) => {
+    if (depth > 3) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walkLib(fullPath, depth + 1);
+      } else if (
+        entry.isFile() &&
+        entry.name.endsWith('.dart') &&
+        !entry.name.endsWith('.g.dart') &&
+        !entry.name.endsWith('.freezed.dart')
+      ) {
+        let isEntry = entry.name === 'main.dart' || /^main_[a-z0-9_]+\.dart$/i.test(entry.name);
+        if (!isEntry) {
+          try {
+            const source = fs.readFileSync(fullPath, 'utf8');
+            isEntry = hasDartMainFunction(source);
+          } catch {
+            isEntry = false;
+          }
+        }
+        if (isEntry) {
+          const targetFile = path.relative(projectAbsDir, fullPath).replace(/\\/g, '/');
+          found.push({
+            id: `${projectDirRel}::${targetFile}`,
+            projectDir: projectDirRel,
+            targetFile,
+            label: formatTargetLabel(projectDirRel, targetFile),
+          });
+        }
+      }
+    }
+  };
+
+  walkLib(libDir, 0);
+  return found;
+}
+
+function discoverFlutterTargets(workspaceRoot: string): FlutterTargetOption[] {
+  const flutterDirs: string[] = [];
+
+  const walkWorkspace = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    const pubspecPath = path.join(dir, 'pubspec.yaml');
+    if (fs.existsSync(pubspecPath)) {
+      try {
+        const pubspecContent = fs.readFileSync(pubspecPath, 'utf8');
+        if (isFlutterPubspec(pubspecContent)) {
+          flutterDirs.push(dir);
+        }
+      } catch {
+        // Ignore unreadable pubspec.yaml
+      }
+    }
+
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || IGNORED_WORKSPACE_DIRS.has(entry.name)) continue;
+      walkWorkspace(path.join(dir, entry.name), depth + 1);
+    }
+  };
+
+  walkWorkspace(workspaceRoot, 0);
+
+  const discovered: FlutterTargetOption[] = [];
+  for (const projectAbsDir of flutterDirs) {
+    const relDir = path.relative(workspaceRoot, projectAbsDir).replace(/\\/g, '/') || '.';
+    const entries = collectDartEntrypoints(projectAbsDir, relDir);
+    if (entries.length > 0) {
+      discovered.push(...entries);
+    } else {
+      discovered.push({
+        id: `${relDir}::lib/main.dart`,
+        projectDir: relDir,
+        targetFile: 'lib/main.dart',
+        label: formatTargetLabel(relDir, 'lib/main.dart'),
+      });
+    }
+  }
+
+  return sortFlutterTargets(discovered);
+}
+
+function syncSelectedTarget(discovered: FlutterTargetOption[], requestedId?: unknown) {
+  targets = discovered;
+  if (discovered.length === 0) return null;
+  const preferredId = typeof requestedId === 'string' && requestedId ? requestedId : session.targetId;
+  const matched = discovered.find((t) => t.id === preferredId) ?? discovered[0];
+  session.targetId = matched.id;
+  session.projectDir = matched.projectDir;
+  session.targetFile = matched.targetFile;
+  return matched;
 }
 
 function listFlutterDevices(cwd: string): Promise<FlutterDeviceOption[]> {
@@ -153,12 +292,24 @@ export default function activate(orca: OrcaWorkerContext) {
     try {
       const { root, branch } = await resolveWorkspacePath(orca);
       session.worktreeBranch = branch;
-      const detected = await listFlutterDevices(root);
+      const selected = syncSelectedTarget(discoverFlutterTargets(root));
+      const probeDir = selected ? path.resolve(root, selected.projectDir) : root;
+      const detected = await listFlutterDevices(probeDir);
       if (detected.length > 0) devices = detected;
     } catch {
       // Ignore context lookup errors when no workspace is focused
     }
-    return toJsonSafe({ session, logs, devices });
+    return toJsonSafe({ session, logs, devices, targets });
+  });
+
+  orca.panels.handle('flutter.selectTarget', async (payload) => {
+    try {
+      const { root } = await resolveWorkspacePath(orca);
+      syncSelectedTarget(discoverFlutterTargets(root), payload?.targetId);
+    } catch {
+      // Ignore lookup errors
+    }
+    return toJsonSafe({ session, logs, devices, targets });
   });
 
   orca.panels.handle('flutter.run', async (payload) => {
@@ -169,18 +320,36 @@ export default function activate(orca: OrcaWorkerContext) {
 
     const { root, branch } = await resolveWorkspacePath(orca);
     const deviceId = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
+    const selected = syncSelectedTarget(discoverFlutterTargets(root), payload?.targetId);
+    const projectDir = selected?.projectDir || session.projectDir || '.';
+    const targetFile = selected?.targetFile || session.targetFile || 'lib/main.dart';
+    const projectAbsDir = path.resolve(root, projectDir);
+
     session.deviceId = deviceId;
     session.worktreeBranch = branch;
-    session.status = 'starting';
     session.appId = null;
 
-    const runArgs = deviceId === 'auto' ? ['run', '--machine'] : ['run', '--machine', '-d', deviceId];
+    if (!fs.existsSync(path.join(projectAbsDir, 'pubspec.yaml'))) {
+      session.status = 'error';
+      pushLog(
+        classifyFlutterLog(
+          `Error: No pubspec.yaml found under "${projectAbsDir}". Open a Flutter project or choose a nested Run Entry.`,
+          new Date().toLocaleTimeString('en-US', { hour12: false }),
+          `no-pubspec-${Date.now()}`
+        )
+      );
+      broadcastState(orca);
+      return toJsonSafe({ ok: false, branch, deviceId, session, logs, devices, targets });
+    }
+
+    session.status = 'starting';
+    const runArgs = buildFlutterRunArgs(deviceId, targetFile);
     const proc = spawn('flutter', runArgs, {
-      cwd: root,
+      cwd: projectAbsDir,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     activeProcess = proc;
-    startWatch(root);
+    startWatch(projectAbsDir);
 
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
@@ -250,7 +419,7 @@ export default function activate(orca: OrcaWorkerContext) {
       broadcastState(orca);
     });
 
-    return toJsonSafe({ ok: true, branch, deviceId, session, logs, devices });
+    return toJsonSafe({ ok: true, branch, deviceId, session, logs, devices, targets });
   });
 
   orca.panels.handle('flutter.stop', () => {
@@ -262,20 +431,20 @@ export default function activate(orca: OrcaWorkerContext) {
     }
     session.status = 'idle';
     session.appId = null;
-    return toJsonSafe({ ok: true, session, logs, devices });
+    return toJsonSafe({ ok: true, session, logs, devices, targets });
   });
 
   orca.panels.handle('flutter.reload', (payload) => {
-    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices });
+    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices, targets });
     const fullRestart = Boolean(payload?.fullRestart);
     const t0 = Date.now();
     const sent = sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar'));
     session.lastReloadMs = Date.now() - t0;
-    return toJsonSafe({ ok: sent, fullRestart, session, logs, devices });
+    return toJsonSafe({ ok: sent, fullRestart, session, logs, devices, targets });
   });
 
   orca.panels.handle('flutter.toggleExtension', (payload) => {
-    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices });
+    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices, targets });
     const ext = String(payload?.extension || '');
     const params = (payload?.params as Record<string, unknown>) || {};
     const sent = sendRpc(buildServiceExtensionCommand(rpcSeq++, session.appId, ext, params));
@@ -285,7 +454,7 @@ export default function activate(orca: OrcaWorkerContext) {
     if (ext === 'ext.flutter.timeDilation') session.slowAnimations = Number(params.timeDilation) > 1;
     if (ext === 'ext.flutter.brightnessOverride') session.darkModeOverride = params.value === 'Brightness.dark';
 
-    return toJsonSafe({ ok: sent, session, logs, devices });
+    return toJsonSafe({ ok: sent, session, logs, devices, targets });
   });
 
   orca.panels.handle('flutter.askAgent', async (payload) => {

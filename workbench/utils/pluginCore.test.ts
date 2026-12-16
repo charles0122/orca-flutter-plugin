@@ -60,12 +60,13 @@ test('generateOrcaPluginFiles and buildZipBytes create valid archive with PK sig
     capabilities: Array<{ kind: string }>;
   };
   assert.equal(parsedManifest.id, 'hot-fin');
-  assert.equal(parsedManifest.version, '0.2.0');
+  assert.equal(parsedManifest.version, '0.3.0');
   assert.deepEqual(parsedManifest.capabilities[0], { kind: 'workspace:read' });
 
   const panelFile = files.find((f) => f.path === 'src/panel.tsx');
   assert.ok(panelFile);
   assert.match(panelFile.content, /plugin\.request\(/);
+  assert.match(panelFile.content, /label="Run Entry"/);
   assert.match(panelFile.content, /label="Target Device"/);
   assert.match(panelFile.content, /ui\.has\('Tabs'\)/);
   assert.match(panelFile.content, /<Badge tone=\{isRunning \? 'success' : 'neutral'\}>\{state\.status\}<\/Badge>/);

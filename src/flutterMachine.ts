@@ -16,10 +16,20 @@ export interface FlutterLogEntry {
   fileRef?: string;
 }
 
+export interface FlutterTargetOption {
+  id: string;
+  projectDir: string;
+  targetFile: string;
+  label: string;
+}
+
 export interface FlutterSessionState {
   status: 'idle' | 'starting' | 'running' | 'reloading' | 'error';
   appId: string | null;
   deviceId: string;
+  targetId: string;
+  projectDir: string;
+  targetFile: string;
   wsUri: string | null;
   worktreeBranch: string;
   debugPaint: boolean;
@@ -40,6 +50,54 @@ export interface MachineRpcRequest {
   id: number;
   method: string;
   params?: Record<string, unknown>;
+}
+
+export function isFlutterPubspec(pubspecContent: string): boolean {
+  return /(?:sdk:\s*flutter|^\s*flutter\s*:)/m.test(pubspecContent);
+}
+
+export function hasDartMainFunction(dartSource: string): boolean {
+  return /^(?:(?:Future\s*<\s*void\s*>|void|dynamic)\s+)?main\s*\(/m.test(dartSource);
+}
+
+export function formatTargetLabel(projectDir: string, targetFile: string): string {
+  const normalizedDir = projectDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalizedDir || normalizedDir === '.') {
+    return targetFile;
+  }
+  return `${normalizedDir} · ${targetFile}`;
+}
+
+function targetPriorityScore(target: FlutterTargetOption): number {
+  const isRoot = target.projectDir === '.' || target.projectDir === '';
+  const base = target.targetFile.split('/').pop()?.toLowerCase() ?? '';
+  let fileRank = 4;
+  if (base === 'main.dart') fileRank = 0;
+  else if (base === 'main_dev.dart') fileRank = 1;
+  else if (base === 'main_staging.dart' || base === 'main_stage.dart') fileRank = 2;
+  else if (base === 'main_prod.dart') fileRank = 3;
+  else if (base.startsWith('main')) fileRank = 3;
+  return (isRoot ? 0 : 10) + fileRank;
+}
+
+export function sortFlutterTargets(targets: FlutterTargetOption[]): FlutterTargetOption[] {
+  return [...targets].sort((a, b) => {
+    const scoreDiff = targetPriorityScore(a) - targetPriorityScore(b);
+    if (scoreDiff !== 0) return scoreDiff;
+    return a.label.localeCompare(b.label);
+  });
+}
+
+export function buildFlutterRunArgs(deviceId: string, targetFile?: string): string[] {
+  const args = ['run', '--machine'];
+  const normalizedTarget = targetFile?.trim().replace(/\\/g, '/');
+  if (normalizedTarget && normalizedTarget !== 'lib/main.dart') {
+    args.push('-t', normalizedTarget);
+  }
+  if (deviceId && deviceId !== 'auto') {
+    args.push('-d', deviceId);
+  }
+  return args;
 }
 
 /**
@@ -102,7 +160,7 @@ export function classifyFileChange(
 
   if (normalized.endsWith('.dart')) {
     if (
-      normalized.endsWith('/main.dart') ||
+      /\/main(?:_[a-z0-9_]+)?\.dart$/.test(normalized) ||
       (changedContent &&
         (/\bvoid\s+main\s*\(/.test(changedContent) ||
           /\binitState\s*\(/.test(changedContent) ||

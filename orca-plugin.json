@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "flutter-orca",
   "name": "OrcaFlutter",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.",
   "engines": {
     "orca": ">=1.4.246"

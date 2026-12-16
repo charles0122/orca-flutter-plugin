@@ -16,7 +16,12 @@ import {
   Text,
   type PanelContext,
 } from 'orca';
-import type { FlutterDeviceOption, FlutterLogEntry, FlutterSessionState } from './flutterMachine';
+import type {
+  FlutterDeviceOption,
+  FlutterLogEntry,
+  FlutterSessionState,
+  FlutterTargetOption,
+} from './flutterMachine';
 
 const FALLBACK_DEVICES: FlutterDeviceOption[] = [
   { id: 'auto', label: 'Auto (Booted Simulator)' },
@@ -29,6 +34,9 @@ const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
   status: 'idle',
   appId: null,
   deviceId: 'auto',
+  targetId: '.::lib/main.dart',
+  projectDir: '.',
+  targetFile: 'lib/main.dart',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -42,6 +50,7 @@ const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
 
 const logsAtom = atom<FlutterLogEntry[]>('flutter-orca.logs', []);
 const devicesAtom = atom<FlutterDeviceOption[]>('flutter-orca.devices', []);
+const targetsAtom = atom<FlutterTargetOption[]>('flutter-orca.targets', []);
 const activeTabAtom = atom<string>('flutter-orca.tab', 'toolbar');
 const noticeAtom = atom<string>('flutter-orca.notice', '');
 
@@ -49,6 +58,7 @@ interface WorkerPayload {
   session?: FlutterSessionState;
   logs?: FlutterLogEntry[];
   devices?: FlutterDeviceOption[];
+  targets?: FlutterTargetOption[];
   mode?: string;
 }
 
@@ -56,6 +66,7 @@ function applyWorkerPayload(res?: WorkerPayload | null) {
   if (res?.session) set(sessionAtom, res.session);
   if (Array.isArray(res?.logs)) set(logsAtom, res.logs);
   if (Array.isArray(res?.devices) && res.devices.length > 0) set(devicesAtom, res.devices);
+  if (Array.isArray(res?.targets)) set(targetsAtom, res.targets);
 }
 
 async function callWorker(action: string, params: Record<string, unknown> = {}) {
@@ -80,6 +91,7 @@ export default function OrcaFlutterPanel() {
   const state = read(sessionAtom);
   const logs = read(logsAtom);
   const detectedDevices = read(devicesAtom);
+  const detectedTargets = read(targetsAtom);
   const tab = read(activeTabAtom);
   const notice = read(noticeAtom);
   const isRunning = state.status === 'running' || state.status === 'reloading';
@@ -91,6 +103,11 @@ export default function OrcaFlutterPanel() {
       ? detectedDevices.map((d) => ({ label: d.label, value: d.id }))
       : FALLBACK_DEVICES.filter((d) => d.id !== 'auto').map((d) => ({ label: d.label, value: d.id }))),
   ];
+
+  const targetOptions =
+    detectedTargets.length > 0
+      ? detectedTargets.map((t) => ({ label: t.label, value: t.id }))
+      : [{ label: state.targetFile || 'lib/main.dart', value: state.targetId || '.::lib/main.dart' }];
 
   const togglesCard = (
     <Card>
@@ -227,12 +244,20 @@ export default function OrcaFlutterPanel() {
 
   return (
     <Stack gap="md">
-      <Card title={`OrcaFlutter · ${state.worktreeBranch}`} description="v0.2.0 · Flutter Debug Companion for Orca Simulator">
+      <Card title={`OrcaFlutter · ${state.worktreeBranch}`} description="v0.3.0 · Flutter Debug Companion for Orca Simulator">
         <Stack gap="sm">
           <Row justify="between" align="center">
             <Text weight="medium">Session</Text>
             <Badge tone={badgeTone}>{state.status}</Badge>
           </Row>
+
+          <Select
+            label="Run Entry"
+            value={state.targetId}
+            options={targetOptions}
+            disabled={isRunning}
+            onChange={(targetId: string) => void callWorker('flutter.selectTarget', { targetId })}
+          />
 
           <Row gap="xs" align="center">
             <Select
@@ -246,7 +271,12 @@ export default function OrcaFlutterPanel() {
               <Button
                 variant="solid"
                 tone="accent"
-                onPress={() => callWorker('flutter.run', { deviceId: state.deviceId })}
+                onPress={() =>
+                  callWorker('flutter.run', {
+                    deviceId: state.deviceId,
+                    targetId: state.targetId,
+                  })
+                }
               >
                 Run
               </Button>

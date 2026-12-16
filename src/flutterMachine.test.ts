@@ -1,12 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildFlutterRunArgs,
   buildRestartCommand,
   classifyFileChange,
   classifyFlutterLog,
   formatAgentFixPrompt,
+  formatTargetLabel,
+  hasDartMainFunction,
+  isFlutterPubspec,
   parseDevicesJson,
   parseMachineLine,
+  sortFlutterTargets,
 } from './flutterMachine';
 
 test('parseMachineLine extracts valid JSON-RPC arrays and ignores noise', () => {
@@ -18,6 +23,7 @@ test('parseMachineLine extracts valid JSON-RPC arrays and ignores noise', () => 
 
 test('classifyFileChange chooses hot-reload vs hot-restart vs pub-get', () => {
   assert.equal(classifyFileChange('lib/widgets/product_card.dart', 'return Container();'), 'hot-reload');
+  assert.equal(classifyFileChange('lib/main_dev.dart', 'final env = "dev";'), 'hot-restart');
   assert.equal(classifyFileChange('lib/pages/home_page.dart', 'void initState() {}'), 'hot-restart');
   assert.equal(classifyFileChange('pubspec.yaml'), 'pub-get');
   assert.equal(classifyFileChange('lib/models/user.dart', '@freezed class User {}'), 'build-runner');
@@ -54,4 +60,34 @@ test('parseDevicesJson parses flutter devices --machine JSON safely', () => {
   assert.equal(devices[0].id, '00008130-ABCD');
   assert.match(devices[0].label, /iPhone 17 Pro/);
   assert.deepEqual(parseDevicesJson('not-json'), []);
+});
+
+test('nested Flutter pubspec & flavor entrypoint helpers behave cleanly', () => {
+  assert.equal(isFlutterPubspec('dependencies:\n  flutter:\n    sdk: flutter'), true);
+  assert.equal(isFlutterPubspec('dependencies:\n  shelf: ^1.4.0'), false);
+  assert.equal(hasDartMainFunction('void main() => runApp(App());'), true);
+  assert.equal(hasDartMainFunction('Future<void> main(List<String> args) async {}'), true);
+  assert.equal(hasDartMainFunction('class HomeWidget extends StatelessWidget {}'), false);
+
+  assert.equal(formatTargetLabel('.', 'lib/main_dev.dart'), 'lib/main_dev.dart');
+  assert.equal(formatTargetLabel('apps/mobile', 'lib/main_prod.dart'), 'apps/mobile · lib/main_prod.dart');
+
+  const sorted = sortFlutterTargets([
+    { id: 'apps/mobile::lib/main_prod.dart', projectDir: 'apps/mobile', targetFile: 'lib/main_prod.dart', label: 'apps/mobile · lib/main_prod.dart' },
+    { id: 'apps/mobile::lib/main_dev.dart', projectDir: 'apps/mobile', targetFile: 'lib/main_dev.dart', label: 'apps/mobile · lib/main_dev.dart' },
+    { id: '.::lib/main.dart', projectDir: '.', targetFile: 'lib/main.dart', label: 'lib/main.dart' },
+  ]);
+  assert.equal(sorted[0].id, '.::lib/main.dart');
+  assert.equal(sorted[1].id, 'apps/mobile::lib/main_dev.dart');
+
+  assert.deepEqual(buildFlutterRunArgs('auto', 'lib/main.dart'), ['run', '--machine']);
+  assert.deepEqual(buildFlutterRunArgs('auto', 'lib/main_dev.dart'), ['run', '--machine', '-t', 'lib/main_dev.dart']);
+  assert.deepEqual(buildFlutterRunArgs('00008130-ABCD', 'lib/main_prod.dart'), [
+    'run',
+    '--machine',
+    '-t',
+    'lib/main_prod.dart',
+    '-d',
+    '00008130-ABCD',
+  ]);
 });
