@@ -57,21 +57,24 @@ export const RECOMMENDED_PLUGIN_NAMES: PluginNameCandidate[] = [
   },
   {
     name: 'OrcaFlutter',
-    slug: 'orca-flutter',
+    slug: 'flutter-orca',
     tagline: 'Official-Style Flutter & Dart Toolkit for Orca Worktrees',
     positioning: '直白搜索友好 · 社区检索第一名',
     reason:
-      '用户在市场搜 Flutter 时命中率 100%，零理解成本，非常适合作为功能最全的一站式套件名。',
+      '用户在市场搜 Flutter 时命中率 100%，零理解成本，id 使用 flutter-orca 避开官方保留前缀限制。',
   },
 ];
 
 export function toPluginSlug(name: string): string {
-  const cleaned = name
+  let cleaned = name
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
+  if (cleaned.startsWith('orca-')) {
+    cleaned = `${cleaned.slice(5)}-orca`;
+  }
   return cleaned || 'flutter-pilot';
 }
 
@@ -80,6 +83,8 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
   const displayName = config.name.trim() || 'FlutterPilot';
 
   const manifest = {
+    $schema:
+      'https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json',
     manifestVersion: 2,
     id: slug,
     name: displayName,
@@ -93,16 +98,17 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
     pluginApi: 1,
     main: 'src/worker.ts',
     capabilities: [
-      'workspace:read',
-      'terminal:send',
-      'storage:own',
-      'notifications:show',
+      { kind: 'workspace:read' },
+      { kind: 'terminal:send' },
+      { kind: 'storage:own' },
+      { kind: 'notifications:show' },
     ],
     contributes: {
       panels: [
         {
           id: `${slug}-toolbar`,
           title: displayName,
+          icon: 'zap',
           entry: 'src/panel.tsx',
           ui: 'components',
         },

@@ -1,6 +1,7 @@
 {
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
   "manifestVersion": 2,
-  "id": "orca-flutter",
+  "id": "flutter-orca",
   "name": "OrcaFlutter",
   "version": "0.1.0",
   "description": "VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.",
@@ -11,16 +12,17 @@
   "pluginApi": 1,
   "main": "src/worker.ts",
   "capabilities": [
-    "workspace:read",
-    "terminal:send",
-    "storage:own",
-    "notifications:show"
+    { "kind": "workspace:read" },
+    { "kind": "terminal:send" },
+    { "kind": "storage:own" },
+    { "kind": "notifications:show" }
   ],
   "contributes": {
     "panels": [
       {
-        "id": "orca-flutter-toolbar",
+        "id": "flutter-toolbar",
         "title": "OrcaFlutter",
+        "icon": "zap",
         "entry": "src/panel.tsx",
         "ui": "components"
       }

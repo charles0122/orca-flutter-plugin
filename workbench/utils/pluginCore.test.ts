@@ -9,10 +9,11 @@ import {
 import { generateOrcaPluginFiles, toPluginSlug } from './pluginTemplates';
 import { buildZipBytes, crc32 } from './zipBuilder';
 
-test('toPluginSlug normalizes camelCase and spaces', () => {
+test('toPluginSlug normalizes camelCase and spaces and avoids reserved orca- prefix', () => {
   assert.equal(toPluginSlug('FlutterPilot'), 'flutter-pilot');
   assert.equal(toPluginSlug('DartPulse'), 'dart-pulse');
-  assert.equal(toPluginSlug('Orca Flutter Studio'), 'orca-flutter-studio');
+  assert.equal(toPluginSlug('OrcaFlutter'), 'flutter-orca');
+  assert.equal(toPluginSlug('Orca Flutter Studio'), 'flutter-studio-orca');
 });
 
 test('classifyFileChange handles hot reload vs restart vs pub get', () => {
@@ -53,7 +54,12 @@ test('generateOrcaPluginFiles and buildZipBytes create valid archive with PK sig
   });
   const manifestFile = files.find((f) => f.path === 'orca-plugin.json');
   assert.ok(manifestFile);
-  assert.match(manifestFile.content, /"id": "hot-fin"/);
+  const parsedManifest = JSON.parse(manifestFile.content) as {
+    id: string;
+    capabilities: Array<{ kind: string }>;
+  };
+  assert.equal(parsedManifest.id, 'hot-fin');
+  assert.deepEqual(parsedManifest.capabilities[0], { kind: 'workspace:read' });
 
   const panelFile = files.find((f) => f.path === 'src/panel.tsx');
   assert.ok(panelFile);

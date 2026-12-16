@@ -16,7 +16,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('simulator');
   const [config, setConfig] = useState<PluginConfig>({
     name: 'OrcaFlutter',
-    slug: 'orca-flutter',
+    slug: 'flutter-orca',
     enableAutoReload: true,
     enableDartMcp: true,
     enableWidgetInspectPrompt: true,
