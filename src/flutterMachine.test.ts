@@ -6,7 +6,15 @@ import {
   classifyFileChange,
   classifyFlutterLog,
   formatAgentFixPrompt,
+  getToolbarAvailability,
+  attachmentForWorkspace,
+  emulatorAttachments,
   formatTargetLabel,
+  parseJsonc,
+  parseLaunchConfigurations,
+  pickWorkspaceBranch,
+  runSlotKey,
+  splitDartDefines,
   hasDartMainFunction,
   isFlutterPubspec,
   parseDevicesJson,
@@ -52,6 +60,18 @@ test('classifyFlutterLog never emits undefined keys and classifies CLI errors & 
   const exitedErr = classifyFlutterLog('flutter run exited with code 1', '14:22:00', 'log-exit');
   assert.equal(exitedErr.severity, 'error');
 
+  for (const line of [
+    'Error launching application on iPhone 17.',
+    'Could not build the application for the simulator.',
+    'Failed to build iOS app',
+    "Target Integrity (Xcode): The iOS Simulator deployment target 'IPHONEOS_DEPLOYMENT_TARGET' is set to 13.0, but the range of supported deployment target versions is 15.0 to 27.1.x.",
+  ]) {
+    assert.equal(classifyFlutterLog(line, '14:22:02', 'log-build').severity, 'error', line);
+  }
+  assert.equal(classifyFlutterLog('warning: unused import', '14:22:02', 'log-warn').severity, 'warning');
+  assert.equal(classifyFlutterLog('Running Xcode build...', '14:22:02', 'log-run').severity, 'info');
+  assert.equal(classifyFlutterLog('Xcode build done.', '14:22:02', 'log-done').severity, 'info');
+
   const log = classifyFlutterLog(
     'A RenderFlex overflowed by 24 pixels on the right at lib/widgets/cart_bar.dart:88:12',
     '14:22:01',
@@ -80,8 +100,11 @@ test('nested Flutter pubspec & flavor entrypoint helpers behave cleanly', () => 
   assert.equal(hasDartMainFunction('Future<void> main(List<String> args) async {}'), true);
   assert.equal(hasDartMainFunction('class HomeWidget extends StatelessWidget {}'), false);
 
-  assert.equal(formatTargetLabel('.', 'lib/main_dev.dart'), 'lib/main_dev.dart');
-  assert.equal(formatTargetLabel('apps/mobile', 'lib/main_prod.dart'), 'apps/mobile · lib/main_prod.dart');
+  assert.equal(formatTargetLabel('.', 'lib/main_dev.dart'), 'main_dev.dart');
+  assert.equal(formatTargetLabel('apps/mobile', 'lib/main_prod.dart'), 'apps/mobile/main_prod.dart');
+  assert.equal(pickWorkspaceBranch({ git: 'feature/login', context: 'main' }), 'feature/login');
+  assert.equal(pickWorkspaceBranch({ git: '', listed: '  ', context: 'main' }), 'main');
+  assert.equal(pickWorkspaceBranch({ git: 'HEAD', listed: null, context: '' }), '');
 
   const sorted = sortFlutterTargets([
     { id: 'apps/mobile::lib/main_prod.dart', projectDir: 'apps/mobile', targetFile: 'lib/main_prod.dart', label: 'apps/mobile · lib/main_prod.dart' },
@@ -101,4 +124,80 @@ test('nested Flutter pubspec & flavor entrypoint helpers behave cleanly', () => 
     '-d',
     '00008130-ABCD',
   ]);
+  assert.deepEqual(
+    buildFlutterRunArgs('auto', 'lib/main.dart', {
+      mode: 'profile',
+      flavor: 'dev',
+      dartDefines: ['API=https://example.test'],
+      toolArgs: ['--verbose'],
+      appArgs: ['--demo'],
+    }),
+    ['run', '--machine', '--profile', '--flavor', 'dev', '--dart-define=API=https://example.test', '--verbose', '--', '--demo']
+  );
+  assert.deepEqual(splitDartDefines('A=1, B=2'), ['A=1', 'B=2']);
+  assert.deepEqual(runSlotKey('auto', 'UDID-1'), { key: 'UDID-1', flutterDeviceId: 'UDID-1' });
+  assert.deepEqual(runSlotKey('chrome', 'UDID-1'), { key: 'chrome', flutterDeviceId: 'chrome' });
+  assert.deepEqual(runSlotKey('auto', null), { key: 'default', flutterDeviceId: 'auto' });
+  const attached = emulatorAttachments([
+    { worktreeId: 'repo::/work/feature-a', deviceUdid: 'SIM-A', backend: 'ios' },
+    { worktreeId: 'repo::/work/feature-b', deviceUdid: 'SIM-B', backend: 'ios' },
+  ]);
+  assert.equal(attachmentForWorkspace(attached, '/work/feature-b')?.deviceUdid, 'SIM-B');
+  const launch = parseLaunchConfigurations(
+    parseJsonc(`{
+      "configurations": [
+        {
+          "name": "Dev",
+          "type": "dart",
+          "request": "launch",
+          "program": "lib/main_dev.dart",
+          "flutterMode": "profile",
+          "flavor": "dev",
+          "dartDefine": { "API": "https://example.test" },
+          "toolArgs": ["--verbose"],
+          // comment
+        },
+      ],
+    }`)
+  );
+  assert.equal(launch[0]?.name, 'Dev');
+  assert.equal(launch[0]?.mode, 'profile');
+  assert.deepEqual(launch[0]?.dartDefines, ['API=https://example.test']);
+});
+
+test('getToolbarAvailability keeps VS Code debug toolbar actions in lockstep with status', () => {
+  assert.deepEqual(getToolbarAvailability('idle'), {
+    canRun: true,
+    canStop: false,
+    canReload: false,
+    canToggleExtension: false,
+    canEditConfig: true,
+  });
+  assert.deepEqual(getToolbarAvailability('error'), {
+    canRun: true,
+    canStop: false,
+    canReload: false,
+    canToggleExtension: false,
+    canEditConfig: true,
+  });
+  const starting = getToolbarAvailability('starting');
+  assert.equal(starting.canRun, false);
+  assert.equal(starting.canStop, true);
+  assert.equal(starting.canReload, false);
+  assert.equal(starting.canEditConfig, false);
+  const reloading = getToolbarAvailability('reloading');
+  assert.equal(reloading.canStop, true);
+  assert.equal(reloading.canReload, false);
+  assert.equal(reloading.canEditConfig, false);
+  assert.deepEqual(getToolbarAvailability('running'), {
+    canRun: false,
+    canStop: true,
+    canReload: true,
+    canToggleExtension: true,
+    canEditConfig: false,
+  });
+  const profile = getToolbarAvailability('running', 'profile');
+  assert.equal(profile.canStop, true);
+  assert.equal(profile.canReload, false);
+  assert.equal(profile.canToggleExtension, false);
 });

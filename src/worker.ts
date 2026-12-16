@@ -3,22 +3,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import {
+  attachmentForWorkspace,
   buildFlutterRunArgs,
   buildRestartCommand,
   buildServiceExtensionCommand,
   classifyFileChange,
   classifyFlutterLog,
+  emulatorAttachments,
   formatAgentFixPrompt,
   formatTargetLabel,
   hasDartMainFunction,
   isFlutterPubspec,
   parseDevicesJson,
+  parseJsonc,
+  parseLaunchConfigurations,
+  pickWorkspaceBranch,
   parseMachineLine,
+  runSlotKey,
   sortFlutterTargets,
+  splitArgs,
+  splitDartDefines,
   type FlutterDeviceOption,
   type FlutterLogEntry,
+  type FlutterRunMode,
   type FlutterSessionState,
+  type FlutterStatus,
   type FlutterTargetOption,
+  type LaunchPreset,
 } from './flutterMachine';
 
 interface OrcaWorkspaceContext {
@@ -48,11 +59,68 @@ interface OrcaWorkerContext {
 
 import os from 'node:os';
 
-let activeProcess: ChildProcessWithoutNullStreams | null = null;
-let fsWatcher: fs.FSWatcher | null = null;
-let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-let stopRequested = false;
 let rpcSeq = 1;
+
+interface RunSlot {
+  key: string;
+  deviceId: string;
+  mode: FlutterRunMode;
+  process: ChildProcessWithoutNullStreams | null;
+  stopRequested: boolean;
+  logs: FlutterLogEntry[];
+  status: FlutterStatus;
+  appId: string | null;
+  wsUri: string | null;
+  branch: string;
+  projectDir: string;
+  targetFile: string;
+  statusMessage: string;
+  debugPaint: boolean;
+  inspectMode: boolean;
+  slowAnimations: boolean;
+  perfOverlay: boolean;
+  darkModeOverride: boolean;
+  textScale: number;
+  lastReloadMs: number | null;
+  watcher: fs.FSWatcher | null;
+  debounce: ReturnType<typeof setTimeout> | null;
+  lastOutputLine: string;
+}
+
+const slots = new Map<string, RunSlot>();
+let visibleKey = 'default';
+let followedDeviceId = '';
+let cachedRoot = '';
+let lastAttachmentUdid = '';
+let launchPresets: LaunchPreset[] = [];
+
+function blankSlot(key: string, deviceId: string): RunSlot {
+  return {
+    key,
+    deviceId,
+    mode: 'debug',
+    process: null,
+    stopRequested: false,
+    logs: [],
+    status: 'idle',
+    appId: null,
+    wsUri: null,
+    branch: '',
+    projectDir: '.',
+    targetFile: 'lib/main.dart',
+    statusMessage: 'Ready to launch Flutter',
+    debugPaint: false,
+    inspectMode: false,
+    slowAnimations: false,
+    perfOverlay: false,
+    darkModeOverride: false,
+    textScale: 1.0,
+    lastReloadMs: null,
+    watcher: null,
+    debounce: null,
+    lastOutputLine: '',
+  };
+}
 
 const session: FlutterSessionState = {
   status: 'idle',
@@ -63,7 +131,11 @@ const session: FlutterSessionState = {
   targetFile: 'lib/main.dart',
   statusMessage: 'Ready to launch Flutter',
   wsUri: null,
-  worktreeBranch: 'main',
+  worktreeBranch: '',
+  runningBranch: '',
+  runningProject: '',
+  runMode: 'debug',
+  followedDeviceId: '',
   debugPaint: false,
   inspectMode: false,
   slowAnimations: false,
@@ -76,6 +148,9 @@ const session: FlutterSessionState = {
 let logs: FlutterLogEntry[] = [];
 let devices: FlutterDeviceOption[] = [];
 let targets: FlutterTargetOption[] = [];
+let stateRev = 0;
+let refreshGen = 0;
+let focusedWorkspaceId = '';
 
 function nowTime() {
   return new Date().toLocaleTimeString('en-US', { hour12: false });
@@ -89,26 +164,71 @@ function toJsonSafe<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+function takeSnapshot() {
+  stateRev += 1;
+  return toJsonSafe({ rev: stateRev, session, logs, devices, targets, launchPresets });
+}
+
+function projectVisible() {
+  const slot = slots.get(visibleKey);
+  session.followedDeviceId = followedDeviceId;
+  if (!slot) {
+    session.status = 'idle';
+    session.appId = null;
+    session.wsUri = null;
+    session.runningBranch = '';
+    session.runningProject = '';
+    session.runMode = 'debug';
+    session.statusMessage = 'Ready to launch Flutter';
+    logs = [];
+    return;
+  }
+  session.status = slot.status;
+  session.appId = slot.appId;
+  session.wsUri = slot.wsUri;
+  session.statusMessage = slot.statusMessage;
+  session.debugPaint = slot.debugPaint;
+  session.inspectMode = slot.inspectMode;
+  session.slowAnimations = slot.slowAnimations;
+  session.perfOverlay = slot.perfOverlay;
+  session.darkModeOverride = slot.darkModeOverride;
+  session.textScale = slot.textScale;
+  session.lastReloadMs = slot.lastReloadMs;
+  session.runMode = slot.mode;
+  session.runningBranch = slot.status === 'idle' ? '' : slot.branch;
+  session.runningProject = slot.status === 'idle' ? '' : slot.projectDir;
+  logs = slot.logs;
+}
+
+function showSlot(key: string) {
+  visibleKey = key;
+  projectVisible();
+}
+
 function broadcastState(orca: OrcaWorkerContext) {
+  projectVisible();
+  const snap = takeSnapshot();
   try {
-    orca.panels.post?.('flutter.state', toJsonSafe({ session, logs, devices, targets }));
+    orca.panels.post?.('flutter.state', snap);
   } catch {
     // Ignore when no panel listener is attached yet
   }
+  return snap;
 }
 
-function pushLog(entry: FlutterLogEntry) {
-  logs = [entry, ...logs].slice(0, 200);
+function pushLog(slot: RunSlot, entry: FlutterLogEntry) {
+  slot.logs = [entry, ...slot.logs].slice(0, 200);
   if (entry.severity === 'error') {
     console.error(`[OrcaFlutter][${entry.category}] ${entry.message}`);
   } else {
     console.log(`[OrcaFlutter][${entry.category}] ${entry.message}`);
   }
+  if (slot.key === visibleKey) logs = slot.logs;
 }
 
-function sendRpc(methodPayload: Record<string, unknown>) {
-  if (!activeProcess || activeProcess.killed) return false;
-  activeProcess.stdin.write(`${JSON.stringify([methodPayload])}\n`);
+function sendRpc(slot: RunSlot, methodPayload: Record<string, unknown>) {
+  if (!slot.process || slot.process.killed) return false;
+  slot.process.stdin.write(`${JSON.stringify([methodPayload])}\n`);
   return true;
 }
 
@@ -146,18 +266,38 @@ function resolveFlutterRuntime(projectAbsDir: string, workspaceRoot: string): {
   };
 }
 
+function readGitBranch(root: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, timeout: 2000 }, (err, stdout) => {
+      resolve(err ? '' : stdout.trim());
+    });
+  });
+}
+
 async function resolveWorkspacePath(
-  orca: OrcaWorkerContext
-): Promise<{ root: string; rootSource: string; branch: string; terminalId?: string }> {
+  orca: OrcaWorkerContext,
+  onContext?: (hint: { workspaceId: string; branch: string }) => void,
+): Promise<{ root: string; rootSource: string; branch: string; workspaceId: string; terminalId?: string }> {
   const rawCtx = (await orca.host.call('workspace.readContext')) as
     | (OrcaWorkspaceContext & { path?: string; workspacePath?: string; rootPath?: string })
     | null;
-  const branch = rawCtx?.branch || 'main';
   const terminalId = rawCtx?.terminals?.[0]?.id;
-  let root = rawCtx?.workspacePath || rawCtx?.path || rawCtx?.rootPath || process.cwd();
-  let rootSource = rawCtx?.workspacePath || rawCtx?.path || rawCtx?.rootPath ? 'workspace.readContext' : 'process.cwd';
+  if (!rawCtx) {
+    onContext?.({ workspaceId: '', branch: '' });
+    return { root: process.cwd(), rootSource: 'process.cwd', branch: '', workspaceId: '', terminalId };
+  }
 
-  if (rawCtx?.workspaceId) {
+  const workspaceId = rawCtx.workspaceId ?? '';
+  onContext?.({
+    workspaceId,
+    branch: pickWorkspaceBranch({ context: rawCtx.branch }),
+  });
+
+  let root = rawCtx.workspacePath || rawCtx.path || rawCtx.rootPath || process.cwd();
+  let rootSource = rawCtx.workspacePath || rawCtx.path || rawCtx.rootPath ? 'workspace.readContext' : 'process.cwd';
+  let listedBranch = '';
+
+  if (rawCtx.workspaceId) {
     try {
       const listRes = (await orca.host.call('workspace.list')) as OrcaWorkspaceListResponse;
       const matched = listRes?.workspaces?.find((w) => w.id === rawCtx.workspaceId);
@@ -165,12 +305,19 @@ async function resolveWorkspacePath(
         root = matched.path;
         rootSource = 'workspace.list';
       }
+      if (matched?.branch) listedBranch = matched.branch;
     } catch {
       // Fallback to context path or cwd if workspace.list is unavailable
     }
   }
 
-  return { root, rootSource, branch, terminalId };
+  const branch = pickWorkspaceBranch({
+    git: await readGitBranch(root),
+    listed: listedBranch,
+    context: rawCtx.branch,
+  });
+  cachedRoot = root;
+  return { root, rootSource, branch, workspaceId, terminalId };
 }
 
 const IGNORED_WORKSPACE_DIRS = new Set([
@@ -315,47 +462,119 @@ function listFlutterDevices(cwd: string, workspaceRoot: string): Promise<Flutter
   });
 }
 
-function startWatch(worktreeRoot: string) {
-  fsWatcher?.close();
-  const libDir = path.join(worktreeRoot, 'lib');
+function startWatch(slot: RunSlot, projectAbsDir: string) {
+  slot.watcher?.close();
+  slot.watcher = null;
+  const libDir = path.join(projectAbsDir, 'lib');
   if (!fs.existsSync(libDir)) return;
 
-  fsWatcher = fs.watch(libDir, { recursive: true }, (_eventType, filename) => {
-    if (!filename || session.status !== 'running' || !session.appId) return;
+  slot.watcher = fs.watch(libDir, { recursive: true }, (_eventType, filename) => {
+    if (!filename || slot.status !== 'running' || !slot.appId || slot.mode !== 'debug') return;
     const fullPath = path.join(libDir, filename.toString());
-
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
+    if (slot.debounce) clearTimeout(slot.debounce);
+    slot.debounce = setTimeout(() => {
       let content: string | undefined;
       try {
         content = fs.readFileSync(fullPath, 'utf8');
       } catch {
         content = undefined;
       }
-
       const action = classifyFileChange(fullPath, content);
-      if (action === 'hot-reload' && session.appId) {
-        sendRpc(buildRestartCommand(rpcSeq++, session.appId, false, 'agent-file-watch'));
-      } else if (action === 'hot-restart' && session.appId) {
-        sendRpc(buildRestartCommand(rpcSeq++, session.appId, true, 'structural-change'));
+      if (action === 'hot-reload' && slot.appId) {
+        sendRpc(slot, buildRestartCommand(rpcSeq++, slot.appId, false, 'agent-file-watch'));
+      } else if (action === 'hot-restart' && slot.appId) {
+        sendRpc(slot, buildRestartCommand(rpcSeq++, slot.appId, true, 'structural-change'));
       }
     }, 400);
   });
 }
 
+function readLaunchPresets(root: string): LaunchPreset[] {
+  const file = path.join(root, '.vscode', 'launch.json');
+  try {
+    return parseLaunchConfigurations(parseJsonc(fs.readFileSync(file, 'utf8')));
+  } catch {
+    return [];
+  }
+}
+
+function readActiveEmulator(root: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile('orca', ['emulator', 'list', '--json', '--worktree', 'active'], { timeout: 3000 }, (err, stdout) => {
+      if (err || !stdout) {
+        resolve('');
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout) as { result?: { sessions?: unknown } };
+        const sessions = emulatorAttachments(parsed?.result?.sessions);
+        const matched = attachmentForWorkspace(sessions, root) ?? sessions[0] ?? null;
+        resolve(matched?.deviceUdid ?? '');
+      } catch {
+        resolve('');
+      }
+    });
+  });
+}
+
+function applyFollowedDevice(choice: string, attachedUdid: string) {
+  session.deviceId = choice || 'auto';
+  const slot = runSlotKey(session.deviceId, attachedUdid || null);
+  followedDeviceId = session.deviceId === 'auto' ? attachedUdid : '';
+  lastAttachmentUdid = attachedUdid;
+  if (slot.key !== visibleKey) showSlot(slot.key);
+  else projectVisible();
+}
+
+function loadProjectDetails(orca: OrcaWorkerContext, root: string, gen: number) {
+  // Yield so the branch snapshot can reach the panel before the filesystem walk and device query.
+  setTimeout(() => {
+    void (async () => {
+    if (gen !== refreshGen) return;
+    try {
+      const selected = syncSelectedTarget(discoverFlutterTargets(root));
+      if (gen !== refreshGen) return;
+      launchPresets = readLaunchPresets(root);
+      const attached = await readActiveEmulator(root);
+      if (gen !== refreshGen) return;
+      if (session.deviceId === 'auto') applyFollowedDevice('auto', attached);
+      broadcastState(orca);
+      const probeDir = selected ? path.resolve(root, selected.projectDir) : root;
+      void listFlutterDevices(probeDir, root).then((detected) => {
+        if (gen !== refreshGen) return;
+        if (detected.length > 0) devices = detected;
+        broadcastState(orca);
+      });
+    } catch {
+      // Ignore scan errors; the branch is already on screen.
+    }
+    })();
+  }, 0);
+}
+
 export default function activate(orca: OrcaWorkerContext) {
   orca.panels.handle('flutter.getState', async () => {
+    const gen = ++refreshGen;
     try {
-      const { root, branch } = await resolveWorkspacePath(orca);
-      session.worktreeBranch = branch;
-      const selected = syncSelectedTarget(discoverFlutterTargets(root));
-      const probeDir = selected ? path.resolve(root, selected.projectDir) : root;
-      const detected = await listFlutterDevices(probeDir, root);
-      if (detected.length > 0) devices = detected;
+      const located = await resolveWorkspacePath(orca, (hint) => {
+        if (gen !== refreshGen) return;
+        if (hint.workspaceId !== focusedWorkspaceId) {
+          focusedWorkspaceId = hint.workspaceId;
+          targets = [];
+          devices = [];
+        }
+        if (hint.branch) session.worktreeBranch = hint.branch;
+        broadcastState(orca);
+      });
+      if (gen !== refreshGen) return { ok: true };
+      session.worktreeBranch = located.branch;
+      const snap = broadcastState(orca);
+      loadProjectDetails(orca, located.root, gen);
+      return snap;
     } catch {
       // Ignore context lookup errors when no workspace is focused
+      return { ok: true };
     }
-    return toJsonSafe({ session, logs, devices, targets });
   });
 
   orca.panels.handle('flutter.selectTarget', async (payload) => {
@@ -365,37 +584,65 @@ export default function activate(orca: OrcaWorkerContext) {
     } catch {
       // Ignore lookup errors
     }
-    return toJsonSafe({ session, logs, devices, targets });
+    return takeSnapshot();
+  });
+
+  orca.panels.handle('flutter.followDevice', async (payload) => {
+    const choice = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
+    const attached = cachedRoot ? await readActiveEmulator(cachedRoot) : '';
+    applyFollowedDevice(choice, attached);
+    return broadcastState(orca);
   });
 
   orca.panels.handle('flutter.clearLogs', () => {
+    const slot = slots.get(visibleKey);
+    if (slot) slot.logs = [];
     logs = [];
-    return toJsonSafe({ session, logs, devices, targets });
+    return broadcastState(orca);
   });
 
   orca.panels.handle('flutter.run', async (payload) => {
-    if (activeProcess) {
-      stopRequested = true;
-      activeProcess.kill('SIGTERM');
-      activeProcess = null;
-    }
-
     const { root, rootSource, branch } = await resolveWorkspacePath(orca);
-    const deviceId = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
+    const choice = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
+    const attached = choice === 'auto' ? await readActiveEmulator(root) : lastAttachmentUdid;
+    const target = runSlotKey(choice, attached || null);
     const selected = syncSelectedTarget(discoverFlutterTargets(root), payload?.targetId);
     const projectDir = selected?.projectDir || session.projectDir || '.';
     const targetFile = selected?.targetFile || session.targetFile || 'lib/main.dart';
     const projectAbsDir = path.resolve(root, projectDir);
+    const mode: FlutterRunMode = payload?.mode === 'profile' || payload?.mode === 'release' ? payload.mode : 'debug';
 
-    session.deviceId = deviceId;
+    session.deviceId = choice;
     session.worktreeBranch = branch;
-    session.appId = null;
-    stopRequested = false;
+    followedDeviceId = choice === 'auto' ? attached : '';
+    lastAttachmentUdid = attached;
+    visibleKey = target.key;
+
+    const previous = slots.get(target.key);
+    if (previous?.process) {
+      previous.stopRequested = true;
+      previous.watcher?.close();
+      previous.watcher = null;
+      const old = previous.process;
+      previous.process = null;
+      old.kill('SIGTERM');
+    }
+    const slot = previous ?? blankSlot(target.key, target.flutterDeviceId);
+    slot.deviceId = target.flutterDeviceId;
+    slot.mode = mode;
+    slot.branch = branch;
+    slot.projectDir = projectDir;
+    slot.targetFile = targetFile;
+    slot.stopRequested = false;
+    slot.appId = null;
+    slots.set(target.key, slot);
 
     if (!fs.existsSync(path.join(projectAbsDir, 'pubspec.yaml'))) {
-      session.status = 'error';
-      session.statusMessage = `No pubspec.yaml found in ${projectAbsDir} (from ${rootSource})`;
+      slot.status = 'error';
+      slot.appId = null;
+      slot.statusMessage = `No pubspec.yaml found in ${projectAbsDir} (from ${rootSource})`;
       pushLog(
+        slot,
         classifyFlutterLog(
           `Error: No pubspec.yaml found under "${projectAbsDir}" (workspace source: ${rootSource}). Open a Flutter project or choose a Run Entry.`,
           nowTime(),
@@ -403,16 +650,26 @@ export default function activate(orca: OrcaWorkerContext) {
           { forceError: true, defaultCategory: 'Workspace' }
         )
       );
-      broadcastState(orca);
-      return toJsonSafe({ ok: false, branch, deviceId, session, logs, devices, targets });
+      return { ...broadcastState(orca), ok: false };
     }
 
+    const extra = splitArgs(typeof payload?.extraArgs === 'string' ? payload.extraArgs : '');
+    const splitAt = extra.indexOf('--');
+    const toolArgs = splitAt < 0 ? extra : extra.slice(0, splitAt);
+    const appArgs = splitAt < 0 ? [] : extra.slice(splitAt + 1);
     const runtime = resolveFlutterRuntime(projectAbsDir, root);
-    const runArgs = buildFlutterRunArgs(deviceId, targetFile);
-    session.status = 'starting';
-    session.statusMessage = `Launching ${targetFile} (${projectDir === '.' ? 'root' : projectDir})...`;
+    const runArgs = buildFlutterRunArgs(target.flutterDeviceId, targetFile, {
+      mode,
+      flavor: typeof payload?.flavor === 'string' ? payload.flavor : '',
+      dartDefines: splitDartDefines(typeof payload?.dartDefines === 'string' ? payload.dartDefines : ''),
+      toolArgs,
+      appArgs,
+    });
+    slot.status = 'starting';
+    slot.statusMessage = `Launching ${targetFile} (${projectDir === '.' ? 'root' : projectDir})...`;
 
     pushLog(
+      slot,
       classifyFlutterLog(
         `[start] cwd=${projectAbsDir} (${rootSource}) | cmd=${runtime.bin} ${runArgs.join(' ')}`,
         nowTime(),
@@ -426,21 +683,19 @@ export default function activate(orca: OrcaWorkerContext) {
       env: runtime.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-    activeProcess = proc;
-    startWatch(projectAbsDir);
-
-    let lastOutputLine = '';
+    slot.process = proc;
+    startWatch(slot, projectAbsDir);
 
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
-      if (activeProcess !== proc) return;
+      if (slot.process !== proc) return;
       const trimmed = line.trim();
       if (!trimmed) return;
 
       const events = parseMachineLine(line);
       if (events.length === 0) {
-        lastOutputLine = trimmed;
-        pushLog(classifyFlutterLog(trimmed, nowTime(), makeLogId('stdout'), { defaultCategory: 'Stdout' }));
+        slot.lastOutputLine = trimmed;
+        pushLog(slot, classifyFlutterLog(trimmed, nowTime(), makeLogId('stdout'), { defaultCategory: 'Stdout' }));
         broadcastState(orca);
         return;
       }
@@ -448,28 +703,29 @@ export default function activate(orca: OrcaWorkerContext) {
       let changed = false;
       for (const evt of events) {
         if (evt.event === 'app.start' && evt.params?.appId) {
-          session.appId = String(evt.params.appId);
-          session.statusMessage = `Attached appId ${session.appId}`;
-          pushLog(classifyFlutterLog(`Attached session (${session.appId})`, nowTime(), makeLogId('attach'), { defaultCategory: 'Session' }));
+          slot.appId = String(evt.params.appId);
+          slot.statusMessage = `Attached appId ${slot.appId}`;
+          pushLog(slot, classifyFlutterLog(`Attached session (${slot.appId})`, nowTime(), makeLogId('attach'), { defaultCategory: 'Session' }));
           changed = true;
         } else if (evt.event === 'app.progress' && typeof evt.params?.message === 'string') {
-          session.statusMessage = evt.params.message;
-          lastOutputLine = evt.params.message;
-          pushLog(classifyFlutterLog(evt.params.message, nowTime(), makeLogId('prog'), { defaultCategory: 'Progress' }));
+          slot.statusMessage = evt.params.message;
+          slot.lastOutputLine = evt.params.message;
+          pushLog(slot, classifyFlutterLog(evt.params.message, nowTime(), makeLogId('prog'), { defaultCategory: 'Progress' }));
           changed = true;
         } else if (evt.event === 'app.debugPort' && evt.params?.wsUri) {
-          session.wsUri = String(evt.params.wsUri);
-          pushLog(classifyFlutterLog(`VM Service ready: ${session.wsUri}`, nowTime(), makeLogId('vm'), { defaultCategory: 'VM Service' }));
+          slot.wsUri = String(evt.params.wsUri);
+          pushLog(slot, classifyFlutterLog(`VM Service ready: ${slot.wsUri}`, nowTime(), makeLogId('vm'), { defaultCategory: 'VM Service' }));
           changed = true;
         } else if (evt.event === 'app.started') {
-          session.status = 'running';
-          session.statusMessage = `Running ${targetFile}`;
-          pushLog(classifyFlutterLog(`App started (${targetFile})`, nowTime(), makeLogId('started'), { defaultCategory: 'Session' }));
+          slot.status = 'running';
+          slot.statusMessage = `Running ${targetFile}`;
+          pushLog(slot, classifyFlutterLog(`App started (${targetFile})`, nowTime(), makeLogId('started'), { defaultCategory: 'Session' }));
           changed = true;
         } else if (evt.event === 'app.log' && typeof evt.params?.log === 'string') {
-          lastOutputLine = evt.params.log.trim();
+          slot.lastOutputLine = evt.params.log.trim();
           const isErrLog = Boolean(evt.params.error);
           pushLog(
+            slot,
             classifyFlutterLog(
               evt.params.log,
               nowTime(),
@@ -480,8 +736,9 @@ export default function activate(orca: OrcaWorkerContext) {
           changed = true;
         } else if (evt.event === 'daemon.logMessage' && typeof evt.params?.message === 'string') {
           const isErr = evt.params.level === 'error';
-          lastOutputLine = evt.params.message;
+          slot.lastOutputLine = evt.params.message;
           pushLog(
+            slot,
             classifyFlutterLog(evt.params.message, nowTime(), makeLogId('daemon'), {
               forceError: isErr,
               defaultCategory: 'Daemon',
@@ -491,20 +748,20 @@ export default function activate(orca: OrcaWorkerContext) {
         } else if (evt.event === 'app.stop') {
           const stopErr = typeof evt.params?.error === 'string' ? evt.params.error : '';
           if (stopErr) {
-            lastOutputLine = stopErr;
-            session.status = 'error';
-            session.statusMessage = stopErr;
-            pushLog(classifyFlutterLog(`app.stop: ${stopErr}`, nowTime(), makeLogId('stop'), { forceError: true, defaultCategory: 'Session' }));
-          } else if (session.status === 'starting') {
-            session.status = 'error';
-            session.statusMessage = lastOutputLine || 'Flutter stopped before app started';
-            pushLog(classifyFlutterLog(session.statusMessage, nowTime(), makeLogId('stop'), { forceError: true, defaultCategory: 'Session' }));
+            slot.lastOutputLine = stopErr;
+            slot.status = 'error';
+            slot.statusMessage = stopErr;
+            pushLog(slot, classifyFlutterLog(`app.stop: ${stopErr}`, nowTime(), makeLogId('stop'), { forceError: true, defaultCategory: 'Session' }));
+          } else if (slot.status === 'starting') {
+            slot.status = 'error';
+            slot.statusMessage = slot.lastOutputLine || 'Flutter stopped before app started';
+            pushLog(slot, classifyFlutterLog(slot.statusMessage, nowTime(), makeLogId('stop'), { forceError: true, defaultCategory: 'Session' }));
           } else {
-            session.status = 'idle';
-            session.statusMessage = 'Session stopped';
-            pushLog(classifyFlutterLog('Session stopped (app.stop)', nowTime(), makeLogId('stop'), { defaultCategory: 'Session' }));
+            slot.status = 'idle';
+            slot.statusMessage = 'Session stopped';
+            pushLog(slot, classifyFlutterLog('Session stopped (app.stop)', nowTime(), makeLogId('stop'), { defaultCategory: 'Session' }));
           }
-          session.appId = null;
+          slot.appId = null;
           changed = true;
         }
       }
@@ -513,11 +770,12 @@ export default function activate(orca: OrcaWorkerContext) {
 
     const errRl = readline.createInterface({ input: proc.stderr });
     errRl.on('line', (line) => {
-      if (activeProcess !== proc) return;
+      if (slot.process !== proc) return;
       const trimmed = line.trim();
       if (!trimmed) return;
-      lastOutputLine = trimmed;
+      slot.lastOutputLine = trimmed;
       pushLog(
+        slot,
         classifyFlutterLog(trimmed, nowTime(), makeLogId('err'), {
           defaultCategory: 'Stderr',
         })
@@ -526,12 +784,13 @@ export default function activate(orca: OrcaWorkerContext) {
     });
 
     proc.on('error', (err) => {
-      if (activeProcess !== proc) return;
-      session.status = 'error';
-      session.appId = null;
-      session.statusMessage = `Failed to spawn "${runtime.bin}": ${err.message}`;
-      activeProcess = null;
+      if (slot.process !== proc) return;
+      slot.status = 'error';
+      slot.appId = null;
+      slot.statusMessage = `Failed to spawn "${runtime.bin}": ${err.message}`;
+      slot.process = null;
       pushLog(
+        slot,
         classifyFlutterLog(
           `Error: Failed to spawn "${runtime.bin}" (${err.message}). Check PATH / FLUTTER_ROOT / FVM.`,
           nowTime(),
@@ -543,26 +802,28 @@ export default function activate(orca: OrcaWorkerContext) {
     });
 
     proc.on('exit', (code, signal) => {
-      if (activeProcess !== proc) return;
-      const wasStarting = session.status === 'starting';
-      const failed = !stopRequested && (code !== 0 || wasStarting);
+      if (slot.process !== proc) return;
+      const wasStarting = slot.status === 'starting';
+      const failed = !slot.stopRequested && (code !== 0 || wasStarting);
 
       if (failed) {
-        session.status = 'error';
-        const reason = lastOutputLine
-          ? `flutter exited (code=${code ?? 'null'}): ${lastOutputLine}`
+        slot.status = 'error';
+        const reason = slot.lastOutputLine
+          ? `flutter exited (code=${code ?? 'null'}): ${slot.lastOutputLine}`
           : `flutter run exited (code=${code ?? 'null'}, signal=${signal ?? 'none'}) before startup completed`;
-        session.statusMessage = reason;
+        slot.statusMessage = reason;
         pushLog(
+          slot,
           classifyFlutterLog(reason, nowTime(), makeLogId('exit'), {
             forceError: true,
             defaultCategory: 'Exit',
           })
         );
-      } else if (session.status !== 'error') {
-        session.status = 'idle';
-        session.statusMessage = stopRequested ? 'Stopped by user' : 'Flutter session ended';
+      } else if (slot.status !== 'error') {
+        slot.status = 'idle';
+        slot.statusMessage = slot.stopRequested ? 'Stopped by user' : 'Flutter session ended';
         pushLog(
+          slot,
           classifyFlutterLog(
             `[exit] flutter exited (code=${code ?? 'null'}, signal=${signal ?? 'none'})`,
             nowTime(),
@@ -572,51 +833,62 @@ export default function activate(orca: OrcaWorkerContext) {
         );
       }
 
-      session.appId = null;
-      activeProcess = null;
-      stopRequested = false;
+      slot.appId = null;
+      slot.process = null;
+      slot.stopRequested = false;
+      slot.watcher?.close();
+      slot.watcher = null;
       broadcastState(orca);
     });
 
-    return toJsonSafe({ ok: true, branch, deviceId, session, logs, devices, targets });
+    return { ...broadcastState(orca), ok: true };
   });
 
   orca.panels.handle('flutter.stop', () => {
-    stopRequested = true;
-    fsWatcher?.close();
-    fsWatcher = null;
-    if (activeProcess) {
-      activeProcess.kill('SIGTERM');
-      activeProcess = null;
-    }
-    session.status = 'idle';
-    session.statusMessage = 'Stopped by user';
-    session.appId = null;
-    pushLog(classifyFlutterLog('Stopped by user', nowTime(), makeLogId('stop'), { defaultCategory: 'Session' }));
-    return toJsonSafe({ ok: true, session, logs, devices, targets });
+    const slot = slots.get(visibleKey);
+    if (!slot) return { ...broadcastState(orca), ok: true };
+    slot.stopRequested = true;
+    slot.watcher?.close();
+    slot.watcher = null;
+    if (slot.debounce) clearTimeout(slot.debounce);
+    slot.debounce = null;
+    const running = slot.process;
+    slot.process = null;
+    running?.kill('SIGTERM');
+    slot.status = 'idle';
+    slot.statusMessage = 'Stopped by user';
+    slot.appId = null;
+    pushLog(slot, classifyFlutterLog('Stopped by user', nowTime(), makeLogId('stop'), { defaultCategory: 'Session' }));
+    return { ...broadcastState(orca), ok: true };
   });
 
   orca.panels.handle('flutter.reload', (payload) => {
-    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices, targets });
+    const slot = slots.get(visibleKey);
+    if (!slot?.appId || slot.mode !== 'debug') {
+      return { ...broadcastState(orca), ok: false, reason: 'No active debug session' };
+    }
     const fullRestart = Boolean(payload?.fullRestart);
     const t0 = Date.now();
-    const sent = sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar'));
-    session.lastReloadMs = Date.now() - t0;
-    return toJsonSafe({ ok: sent, fullRestart, session, logs, devices, targets });
+    const sent = sendRpc(slot, buildRestartCommand(rpcSeq++, slot.appId, fullRestart, 'toolbar'));
+    slot.lastReloadMs = Date.now() - t0;
+    return { ...broadcastState(orca), ok: sent, fullRestart };
   });
 
   orca.panels.handle('flutter.toggleExtension', (payload) => {
-    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices, targets });
+    const slot = slots.get(visibleKey);
+    if (!slot?.appId || slot.mode !== 'debug') {
+      return { ...broadcastState(orca), ok: false, reason: 'No active debug session' };
+    }
     const ext = String(payload?.extension || '');
     const params = (payload?.params as Record<string, unknown>) || {};
-    const sent = sendRpc(buildServiceExtensionCommand(rpcSeq++, session.appId, ext, params));
+    const sent = sendRpc(slot, buildServiceExtensionCommand(rpcSeq++, slot.appId, ext, params));
 
-    if (ext === 'ext.flutter.debugPaint') session.debugPaint = Boolean(params.enabled);
-    if (ext === 'ext.flutter.inspector.show') session.inspectMode = Boolean(params.enabled);
-    if (ext === 'ext.flutter.timeDilation') session.slowAnimations = Number(params.timeDilation) > 1;
-    if (ext === 'ext.flutter.brightnessOverride') session.darkModeOverride = params.value === 'Brightness.dark';
+    if (ext === 'ext.flutter.debugPaint') slot.debugPaint = Boolean(params.enabled);
+    if (ext === 'ext.flutter.inspector.show') slot.inspectMode = Boolean(params.enabled);
+    if (ext === 'ext.flutter.timeDilation') slot.slowAnimations = Number(params.timeDilation) > 1;
+    if (ext === 'ext.flutter.brightnessOverride') slot.darkModeOverride = params.value === 'Brightness.dark';
 
-    return toJsonSafe({ ok: sent, session, logs, devices, targets });
+    return { ...broadcastState(orca), ok: sent };
   });
 
   orca.panels.handle('flutter.askAgent', async (payload) => {

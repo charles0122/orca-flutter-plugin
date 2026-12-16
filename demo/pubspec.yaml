@@ -1,0 +1,19 @@
+name: orcaflutter_demo
+description: Tiny Flutter app used to try the OrcaFlutter toolbar (run, hot reload, debug paint, diagnostics).
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
