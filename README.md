@@ -13,9 +13,15 @@ VS Code-grade **Debug Toolbar**, **Agentic Auto Hot Reload / Hot Restart**, and 
 - **From GitHub**: Add this repository URL directly in Orca's plugin installer (Orca reads `orca-plugin.json` at the repo root).
 - **From Local Folder**: Clone this repository and select the repository root folder in Orca.
 
-## Local Plugin Development & Checks
+## Local Live Development (No GitHub Push Needed)
+Run inside your cloned plugin folder while Orca is open:
 ```bash
 npm install
+npm run plugin:dev   # runs `orca plugin dev watch .` (auto hot-reloads plugin & streams logs)
+```
+
+## Other Plugin Checks
+```bash
 npm run plugin:types
 npm run plugin:typecheck
 npm run plugin:check

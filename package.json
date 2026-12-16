@@ -1,7 +1,7 @@
 {
   "name": "orca-flutter",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
@@ -11,6 +11,7 @@
     "lint": "tsc --noEmit",
     "plugin:types": "orca plugin types",
     "plugin:typecheck": "tsc -p tsconfig.plugin.json",
+    "plugin:dev": "orca plugin dev watch .",
     "plugin:check": "orca plugin check .",
     "plugin:test": "orca plugin test .",
     "plugin:build": "esbuild src/panel.tsx --bundle --format=esm --jsx=automatic --jsx-import-source=orca --external:orca --external:'orca/*' --outfile=dist/panel.js && esbuild src/worker.ts --bundle --platform=node --format=esm --external:orca --external:'orca/*' --outfile=dist/worker.js"

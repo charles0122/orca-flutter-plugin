@@ -37,9 +37,20 @@ test('buildRestartCommand builds flutter --machine app.restart payload', () => {
   assert.equal(cmd.params?.appId, 'app-42');
 });
 
-test('classifyFlutterLog never emits undefined keys and formatAgentFixPrompt captures location', () => {
+test('classifyFlutterLog never emits undefined keys and classifies CLI errors & locations', () => {
   const plain = classifyFlutterLog('No devices found', '14:22:00', 'log-0');
   assert.equal('fileRef' in plain, false);
+  assert.equal(plain.severity, 'info');
+
+  const forcedErr = classifyFlutterLog('No supported devices connected.', '14:22:00', 'log-err', {
+    forceError: true,
+    defaultCategory: 'Flutter CLI',
+  });
+  assert.equal(forcedErr.severity, 'error');
+  assert.equal(forcedErr.category, 'Flutter CLI');
+
+  const exitedErr = classifyFlutterLog('flutter run exited with code 1', '14:22:00', 'log-exit');
+  assert.equal(exitedErr.severity, 'error');
 
   const log = classifyFlutterLog(
     'A RenderFlex overflowed by 24 pixels on the right at lib/widgets/cart_bar.dart:88:12',

@@ -30,6 +30,7 @@ export interface FlutterSessionState {
   targetId: string;
   projectDir: string;
   targetFile: string;
+  statusMessage: string;
   wsUri: string | null;
   worktreeBranch: string;
   debugPaint: boolean;
@@ -255,7 +256,8 @@ export function parseDevicesJson(rawOutput: string): FlutterDeviceOption[] {
 export function classifyFlutterLog(
   rawMessage: string,
   timestamp: string,
-  id: string
+  id: string,
+  options?: { forceError?: boolean; defaultCategory?: string }
 ): FlutterLogEntry {
   const overflowMatch = rawMessage.match(/RenderFlex overflowed by ([\d.]+) pixels/i);
   const fileMatch = rawMessage.match(/(lib\/[^\s:]+\.dart:\d+(?::\d+)?)/);
@@ -273,15 +275,23 @@ export function classifyFlutterLog(
   }
 
   if (
+    options?.forceError ||
     /EXCEPTION CAUGHT BY/i.test(rawMessage) ||
     /Error:/i.test(rawMessage) ||
-    /Unhandled Exception/i.test(rawMessage)
+    /Unhandled Exception/i.test(rawMessage) ||
+    /FAILURE:/i.test(rawMessage) ||
+    /Version solving failed/i.test(rawMessage) ||
+    /Target file .* not found/i.test(rawMessage) ||
+    /No supported devices/i.test(rawMessage) ||
+    /No pubspec\.yaml found/i.test(rawMessage) ||
+    /Could not find/i.test(rawMessage) ||
+    /exited with code [1-9]/i.test(rawMessage)
   ) {
     return {
       id,
       timestamp,
       severity: 'error',
-      category: 'Runtime Exception',
+      category: options?.defaultCategory || 'Runtime Exception',
       message: rawMessage.trim(),
       ...fileRefProp,
     };
@@ -301,7 +311,7 @@ export function classifyFlutterLog(
     id,
     timestamp,
     severity: 'info',
-    category: 'Flutter',
+    category: options?.defaultCategory || 'Flutter',
     message: rawMessage.trim(),
     ...fileRefProp,
   };

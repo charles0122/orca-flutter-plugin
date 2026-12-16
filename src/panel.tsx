@@ -37,6 +37,7 @@ const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
   targetId: '.::lib/main.dart',
   projectDir: '.',
   targetFile: 'lib/main.dart',
+  statusMessage: 'Ready to launch Flutter',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -199,6 +200,49 @@ export default function OrcaFlutterPanel() {
     </Stack>
   );
 
+  const logsContent = (
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Text size="xs" muted>{`Showing latest ${Math.min(logs.length, 25)} of ${logs.length} lines`}</Text>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={logs.length === 0}
+          onPress={() => callWorker('flutter.clearLogs')}
+        >
+          Clear
+        </Button>
+      </Row>
+      {logs.length === 0 ? (
+        <Card>
+          <Text muted>No Flutter CLI output yet. Click Run to inspect startup and runtime logs.</Text>
+        </Card>
+      ) : (
+        logs.slice(0, 25).map((entry) => {
+          const entryTone =
+            entry.severity === 'error'
+              ? 'danger'
+              : entry.severity === 'warning'
+              ? 'warning'
+              : entry.severity === 'reload'
+              ? 'success'
+              : 'neutral';
+          return (
+            <Card key={entry.id}>
+              <Stack gap="xs">
+                <Row justify="between" align="center">
+                  <Badge tone={entryTone}>{entry.category}</Badge>
+                  <Text size="xs" muted>{entry.timestamp}</Text>
+                </Row>
+                <Text size="xs">{entry.message}</Text>
+              </Stack>
+            </Card>
+          );
+        })
+      )}
+    </Stack>
+  );
+
   const sectionTabs =
     ui.has('Tabs') && ui.has('Tab') ? (
       h(
@@ -209,6 +253,7 @@ export default function OrcaFlutterPanel() {
           onChange: (next: string) => set(activeTabAtom, next),
         },
         h('Tab', { value: 'toolbar', label: 'Debug Toggles' }, togglesCard),
+        h('Tab', { value: 'logs', label: `Logs (${logs.length})` }, logsContent),
         h('Tab', { value: 'issues', label: `Diagnostics (${issues.length})` }, diagnosticsContent)
       )
     ) : (
@@ -222,6 +267,13 @@ export default function OrcaFlutterPanel() {
             Debug Toggles
           </Button>
           <Button
+            variant={tab === 'logs' ? 'solid' : 'outline'}
+            tone={tab === 'logs' ? 'accent' : 'neutral'}
+            onPress={() => set(activeTabAtom, 'logs')}
+          >
+            {`Logs (${logs.length})`}
+          </Button>
+          <Button
             variant={tab === 'issues' ? 'solid' : 'outline'}
             tone={tab === 'issues' ? 'accent' : 'neutral'}
             onPress={() => set(activeTabAtom, 'issues')}
@@ -229,7 +281,7 @@ export default function OrcaFlutterPanel() {
             {`Diagnostics (${issues.length})`}
           </Button>
         </Row>
-        {tab === 'toolbar' ? togglesCard : diagnosticsContent}
+        {tab === 'toolbar' ? togglesCard : tab === 'logs' ? logsContent : diagnosticsContent}
       </Stack>
     );
 
@@ -244,12 +296,17 @@ export default function OrcaFlutterPanel() {
 
   return (
     <Stack gap="md">
-      <Card title={`OrcaFlutter · ${state.worktreeBranch}`} description="v0.3.0 · Flutter Debug Companion for Orca Simulator">
+      <Card title={`OrcaFlutter · ${state.worktreeBranch}`} description="v0.3.1 · Flutter Debug Companion for Orca Simulator">
         <Stack gap="sm">
           <Row justify="between" align="center">
             <Text weight="medium">Session</Text>
             <Badge tone={badgeTone}>{state.status}</Badge>
           </Row>
+          {state.statusMessage ? (
+            <Text size="xs" tone={state.status === 'error' ? 'danger' : undefined} muted={state.status !== 'error'}>
+              {state.statusMessage}
+            </Text>
+          ) : null}
 
           <Select
             label="Run Entry"
