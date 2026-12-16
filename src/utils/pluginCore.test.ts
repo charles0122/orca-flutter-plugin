@@ -60,8 +60,10 @@ test('generateOrcaPluginFiles and buildZipBytes create valid archive with PK sig
   assert.match(panelFile.content, /plugin\.request\(/);
   assert.match(panelFile.content, /tone=/);
 
-  const zipBytes = buildZipBytes(files.map((f) => ({ path: `hot-fin/${f.path}`, content: f.content })));
+  const zipBytes = buildZipBytes(files.map((f) => ({ path: f.path, content: f.content })));
   assert.equal(zipBytes[0], 0x50); // 'P'
   assert.equal(zipBytes[1], 0x4b); // 'K'
+  const zipAscii = new TextDecoder().decode(zipBytes);
+  assert.match(zipAscii, /orca-plugin\.json/);
   assert.ok(crc32(new TextEncoder().encode('hello')) > 0);
 });

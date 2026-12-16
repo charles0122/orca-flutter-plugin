@@ -29,7 +29,7 @@ export default function App() {
   const handleDownloadZip = () => {
     const zipBytes = buildZipBytes(
       generatedFiles.map((file) => ({
-        path: `${currentSlug}/${file.path}`,
+        path: file.path,
         content: file.content,
       }))
     );
@@ -39,7 +39,7 @@ export default function App() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `${currentSlug}-orca-plugin.zip`;
+    link.download = `${currentSlug}.zip`;
     document.body.appendChild(link);
     link.click();
     link.remove();

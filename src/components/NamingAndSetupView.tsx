@@ -124,7 +124,19 @@ export const SetupView: React.FC<SetupViewProps> = ({ slug }) => {
 
       <div className="bg-[#141418] border border-zinc-800 rounded-xl divide-y divide-zinc-800">
         <div className="p-5 space-y-2">
-          <h3 className="text-sm font-semibold text-zinc-100">01. 生成宿主类型并静态检查组件树</h3>
+          <h3 className="text-sm font-semibold text-zinc-100">01. 解压并选择包含 orca-plugin.json 的根目录</h3>
+          <p className="text-xs text-zinc-400">
+            下载 <span className="font-mono text-zinc-200">{slug}.zip</span> 后直接解压，在 Orca 导入本地插件时请选择直接包含 <span className="font-mono text-zinc-200">orca-plugin.json</span> 的那一层文件夹（若出现套娃文件夹，请点进内层再选）。
+          </p>
+          <pre className="p-3 bg-[#0B0B0E] text-zinc-200 border border-zinc-800 rounded-lg text-xs font-mono overflow-x-auto">
+{`unzip ${slug}.zip -d ${slug}
+cd ${slug}
+ls orca-plugin.json`}
+          </pre>
+        </div>
+
+        <div className="p-5 space-y-2">
+          <h3 className="text-sm font-semibold text-zinc-100">02. 生成宿主类型并静态检查组件树</h3>
           <p className="text-xs text-zinc-400">
             先生成 Orca 运行时类型定义，再用官方 CLI 检查组件标签与属性是否符合宿主目录规范。
           </p>
@@ -138,7 +150,7 @@ orca plugin test .`}
         </div>
 
         <div className="p-5 space-y-2">
-          <h3 className="text-sm font-semibold text-zinc-100">02. 在对话模式启用 Dart 官方 MCP（可选增强）</h3>
+          <h3 className="text-sm font-semibold text-zinc-100">03. 在对话模式启用 Dart 官方 MCP（可选增强）</h3>
           <p className="text-xs text-zinc-400">
             如果你使用 Dart 3.9+，推荐同时挂载官方 MCP Server，让 Agent 除了被动文件监听外，也能主动调用 get_widget_tree 和 hot_reload。
           </p>
@@ -155,7 +167,7 @@ orca plugin test .`}
         </div>
 
         <div className="p-5 space-y-2">
-          <h3 className="text-sm font-semibold text-zinc-100">03. 构建产物并安装到 Orca</h3>
+          <h3 className="text-sm font-semibold text-zinc-100">04. 构建产物并安装到 Orca</h3>
           <p className="text-xs text-zinc-400">
             构建时务必把 orca 与 orca/* 设为 external，由 Orca 桌面端在运行时提供。
           </p>
