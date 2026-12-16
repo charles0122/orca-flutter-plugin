@@ -166,6 +166,17 @@ import {
   type FlutterSessionState,
 } from './flutterMachine';
 
+interface OrcaWorkspaceContext {
+  workspaceId?: string;
+  branch?: string;
+  displayName?: string;
+  terminals?: Array<{ id: string; title?: string }>;
+}
+
+interface OrcaWorkspaceListResponse {
+  workspaces?: Array<{ id: string; path: string; branch: string | null }>;
+}
+
 interface OrcaWorkerContext {
   host: {
     call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -203,6 +214,23 @@ function sendRpc(payload: Record<string, unknown>) {
   return true;
 }
 
+async function resolveWorkspacePath(orca: OrcaWorkerContext) {
+  const ctx = (await orca.host.call('workspace.readContext')) as OrcaWorkspaceContext | null;
+  const branch = ctx?.branch || 'main';
+  const terminalId = ctx?.terminals?.[0]?.id;
+  let root = process.cwd();
+  if (ctx?.workspaceId) {
+    try {
+      const listRes = (await orca.host.call('workspace.list')) as OrcaWorkspaceListResponse;
+      const matched = listRes?.workspaces?.find((w) => w.id === ctx.workspaceId);
+      if (matched?.path) root = matched.path;
+    } catch {
+      // ignore
+    }
+  }
+  return { root, branch, terminalId };
+}
+
 ${
   config.enableAutoReload
     ? `function startAutoReloadWatch(worktreeRoot: string) {
@@ -234,16 +262,23 @@ ${
 }
 
 export default function activate(orca: OrcaWorkerContext) {
-  orca.panels.handle('flutter.getState', () => ({ session, logs }));
+  orca.panels.handle('flutter.getState', async () => {
+    try {
+      const { branch } = await resolveWorkspacePath(orca);
+      session.worktreeBranch = branch;
+    } catch {
+      // ignore
+    }
+    return { session, logs };
+  });
 
   orca.panels.handle('flutter.run', async (payload) => {
     if (activeProcess) {
       activeProcess.kill('SIGTERM');
       activeProcess = null;
     }
-    const ctx = await orca.host.call('workspace.readContext');
-    const root = String(ctx.worktreePath || ctx.rootPath || process.cwd());
-    session.worktreeBranch = String(ctx.branch || 'main');
+    const { root, branch } = await resolveWorkspacePath(orca);
+    session.worktreeBranch = branch;
     session.deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId : session.deviceId;
     session.status = 'starting';
 
@@ -312,10 +347,10 @@ ${
   orca.panels.handle('flutter.askAgent', async (payload) => {
     const entry = payload?.entry as FlutterLogEntry | undefined;
     if (!entry) return { ok: false, mode: 'none' };
-    const ctx = await orca.host.call('workspace.readContext');
+    const { terminalId } = await resolveWorkspacePath(orca);
     const prompt = formatAgentFixPrompt(entry);
-    if (typeof ctx.terminalId === 'string') {
-      await orca.host.call('terminal.sendText', { terminalId: ctx.terminalId, text: prompt, submit: false });
+    if (terminalId) {
+      await orca.host.call('terminal.sendText', { terminalId, text: prompt, enter: false });
       return { ok: true, mode: 'terminal', prompt };
     }
     await orca.host.call('notifications.show', {
@@ -331,9 +366,12 @@ ${
 
   const panelTsx = `import {
   atom,
+  h,
+  on,
   plugin,
   read,
   set,
+  ui,
   Badge,
   Button,
   Card,
@@ -341,8 +379,8 @@ ${
   Select,
   Stack,
   Switch,
-  Tabs,
   Text,
+  type PanelContext,
 } from 'orca';
 import type { FlutterLogEntry, FlutterSessionState } from './flutterMachine';
 
@@ -376,6 +414,15 @@ async function callWorker(action: string, params: Record<string, unknown> = {}) 
   return res;
 }
 
+export function setup(ctx: PanelContext) {
+  void callWorker('flutter.getState');
+  ctx.subscriptions.push(
+    on('workspace.changed', () => {
+      void callWorker('flutter.getState');
+    })
+  );
+}
+
 export default function ${displayName.replace(/[^A-Za-z0-9]/g, '') || 'OrcaFlutter'}Panel() {
   const state = read(sessionAtom);
   const logs = read(logsAtom);
@@ -384,17 +431,145 @@ export default function ${displayName.replace(/[^A-Za-z0-9]/g, '') || 'OrcaFlutt
   const isRunning = state.status === 'running' || state.status === 'reloading';
   const issues = logs.filter((item) => item.severity === 'error' || item.severity === 'warning');
 
+  const togglesCard = (
+    <Card>
+      <Stack gap="sm">
+        <Switch
+          label="Widget Inspector"
+          checked={state.inspectMode}
+          disabled={!isRunning}
+          onChange={(enabled: boolean) =>
+            callWorker('flutter.toggleExtension', {
+              extension: 'ext.flutter.inspector.show',
+              params: { enabled },
+            })
+          }
+        />
+        <Switch
+          label="Debug Paint"
+          checked={state.debugPaint}
+          disabled={!isRunning}
+          onChange={(enabled: boolean) =>
+            callWorker('flutter.toggleExtension', {
+              extension: 'ext.flutter.debugPaint',
+              params: { enabled },
+            })
+          }
+        />
+        <Switch
+          label="Slow Animations"
+          checked={state.slowAnimations}
+          disabled={!isRunning}
+          onChange={(enabled: boolean) =>
+            callWorker('flutter.toggleExtension', {
+              extension: 'ext.flutter.timeDilation',
+              params: { timeDilation: enabled ? 5.0 : 1.0 },
+            })
+          }
+        />
+${
+  config.enableEnvOverrides
+    ? `        <Switch
+          label="Dark Brightness"
+          checked={state.darkModeOverride}
+          disabled={!isRunning}
+          onChange={(enabled: boolean) =>
+            callWorker('flutter.toggleExtension', {
+              extension: 'ext.flutter.brightnessOverride',
+              params: { value: enabled ? 'Brightness.dark' : 'Brightness.light' },
+            })
+          }
+        />`
+    : ''
+}
+      </Stack>
+    </Card>
+  );
+
+  const diagnosticsContent = (
+    <Stack gap="sm">
+      {notice ? <Text size="xs" tone="accent">{notice}</Text> : null}
+      {issues.length === 0 ? (
+        <Card>
+          <Text muted>No runtime exceptions or RenderFlex overflows detected.</Text>
+        </Card>
+      ) : (
+        issues.slice(0, 6).map((entry) => (
+          <Card key={entry.id}>
+            <Stack gap="xs">
+              <Row justify="between" align="center">
+                <Badge tone={entry.severity === 'error' ? 'danger' : 'warning'}>{entry.category}</Badge>
+                <Text size="xs" muted>{entry.timestamp}</Text>
+              </Row>
+              <Text size="sm">{entry.message}</Text>
+${
+  config.enableWidgetInspectPrompt
+    ? `              <Button
+                variant="outline"
+                tone="accent"
+                onPress={async () => {
+                  const res = await callWorker('flutter.askAgent', { entry });
+                  set(noticeAtom, res?.mode === 'terminal' ? '已注入当前 Orca 终端输入框' : '未检测到终端会话，请查看通知');
+                }}
+              >
+                发送到 Orca 终端对话
+              </Button>`
+    : ''
+}
+            </Stack>
+          </Card>
+        ))
+      )}
+    </Stack>
+  );
+
+  const sectionTabs =
+    ui.has('Tabs') && ui.has('Tab') ? (
+      h(
+        'Tabs',
+        {
+          label: 'Flutter Panel Sections',
+          value: tab,
+          onChange: (next: string) => set(activeTabAtom, next),
+        },
+        h('Tab', { value: 'toolbar', label: 'Debug Toggles' }, togglesCard),
+        h('Tab', { value: 'issues', label: \`Diagnostics (\${issues.length})\` }, diagnosticsContent)
+      )
+    ) : (
+      <Stack gap="sm">
+        <Row gap="xs">
+          <Button
+            variant={tab === 'toolbar' ? 'solid' : 'outline'}
+            tone={tab === 'toolbar' ? 'accent' : 'neutral'}
+            onPress={() => set(activeTabAtom, 'toolbar')}
+          >
+            Debug Toggles
+          </Button>
+          <Button
+            variant={tab === 'issues' ? 'solid' : 'outline'}
+            tone={tab === 'issues' ? 'accent' : 'neutral'}
+            onPress={() => set(activeTabAtom, 'issues')}
+          >
+            {\`Diagnostics (\${issues.length})\`}
+          </Button>
+        </Row>
+        {tab === 'toolbar' ? togglesCard : diagnosticsContent}
+      </Stack>
+    );
+
   return (
     <Stack gap="md">
       <Card title={\`${displayName} · \${state.worktreeBranch}\`} description="Flutter Debug Companion">
         <Stack gap="sm">
           <Row justify="between" align="center">
-            <Text>Session</Text>
-            <Badge tone={isRunning ? 'success' : 'neutral'} text={state.status} />
+            <Text weight="medium">Session</Text>
+            <Badge tone={isRunning ? 'success' : 'neutral'}>{state.status}</Badge>
           </Row>
 
           <Row gap="xs" align="center">
             <Select
+              label="Target Device"
+              labelHidden
               value={state.deviceId}
               options={[
                 { label: 'iOS Simulator', value: 'ios-sim' },
@@ -428,98 +603,7 @@ export default function ${displayName.replace(/[^A-Za-z0-9]/g, '') || 'OrcaFlutt
         </Stack>
       </Card>
 
-      <Tabs
-        value={tab}
-        onChange={(next: string) => set(activeTabAtom, next)}
-        tabs={[
-          { id: 'toolbar', label: 'Debug Toggles' },
-          { id: 'issues', label: \`Diagnostics (\${issues.length})\` },
-        ]}
-      />
-
-      {tab === 'toolbar' ? (
-        <Card>
-          <Stack gap="sm">
-            <Switch
-              label="Widget Inspector"
-              checked={state.inspectMode}
-              disabled={!isRunning}
-              onChange={(enabled: boolean) =>
-                callWorker('flutter.toggleExtension', {
-                  extension: 'ext.flutter.inspector.show',
-                  params: { enabled },
-                })
-              }
-            />
-            <Switch
-              label="Debug Paint"
-              checked={state.debugPaint}
-              disabled={!isRunning}
-              onChange={(enabled: boolean) =>
-                callWorker('flutter.toggleExtension', {
-                  extension: 'ext.flutter.debugPaint',
-                  params: { enabled },
-                })
-              }
-            />
-            <Switch
-              label="Slow Animations"
-              checked={state.slowAnimations}
-              disabled={!isRunning}
-              onChange={(enabled: boolean) =>
-                callWorker('flutter.toggleExtension', {
-                  extension: 'ext.flutter.timeDilation',
-                  params: { timeDilation: enabled ? 5.0 : 1.0 },
-                })
-              }
-            />
-${
-  config.enableEnvOverrides
-    ? `            <Switch
-              label="Dark Brightness"
-              checked={state.darkModeOverride}
-              disabled={!isRunning}
-              onChange={(enabled: boolean) =>
-                callWorker('flutter.toggleExtension', {
-                  extension: 'ext.flutter.brightnessOverride',
-                  params: { value: enabled ? 'Brightness.dark' : 'Brightness.light' },
-                })
-              }
-            />`
-    : ''
-}
-          </Stack>
-        </Card>
-      ) : (
-        <Stack gap="sm">
-          {notice ? <Text>{notice}</Text> : null}
-          {issues.map((entry) => (
-            <Card key={entry.id}>
-              <Stack gap="xs">
-                <Row justify="between" align="center">
-                  <Badge tone={entry.severity === 'error' ? 'danger' : 'warning'} text={entry.category} />
-                  <Text>{entry.timestamp}</Text>
-                </Row>
-                <Text>{entry.message}</Text>
-${
-  config.enableWidgetInspectPrompt
-    ? `                <Button
-                  variant="outline"
-                  tone="accent"
-                  onPress={async () => {
-                    const res = await callWorker('flutter.askAgent', { entry });
-                    set(noticeAtom, res?.mode === 'terminal' ? '已注入当前 Orca 终端输入框' : '未检测到终端会话，请查看通知');
-                  }}
-                >
-                  发送到 Orca 终端对话
-                </Button>`
-    : ''
-}
-              </Stack>
-            </Card>
-          ))}
-        </Stack>
-      )}
+      {sectionTabs}
     </Stack>
   );
 }

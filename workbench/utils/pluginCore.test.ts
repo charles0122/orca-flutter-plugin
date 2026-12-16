@@ -64,7 +64,9 @@ test('generateOrcaPluginFiles and buildZipBytes create valid archive with PK sig
   const panelFile = files.find((f) => f.path === 'src/panel.tsx');
   assert.ok(panelFile);
   assert.match(panelFile.content, /plugin\.request\(/);
-  assert.match(panelFile.content, /tone=/);
+  assert.match(panelFile.content, /label="Target Device"/);
+  assert.match(panelFile.content, /ui\.has\('Tabs'\)/);
+  assert.match(panelFile.content, /<Badge tone=\{isRunning \? 'success' : 'neutral'\}>\{state\.status\}<\/Badge>/);
 
   const zipBytes = buildZipBytes(files.map((f) => ({ path: f.path, content: f.content })));
   assert.equal(zipBytes[0], 0x50); // 'P'

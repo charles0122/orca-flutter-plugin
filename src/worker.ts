@@ -13,6 +13,21 @@ import {
   type FlutterSessionState,
 } from './flutterMachine';
 
+interface OrcaWorkspaceContext {
+  workspaceId?: string;
+  branch?: string;
+  displayName?: string;
+  terminals?: Array<{ id: string; title?: string }>;
+}
+
+interface OrcaWorkspaceListResponse {
+  workspaces?: Array<{
+    id: string;
+    path: string;
+    branch: string | null;
+  }>;
+}
+
 interface OrcaWorkerContext {
   host: {
     call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -33,7 +48,7 @@ let rpcSeq = 1;
 const session: FlutterSessionState = {
   status: 'idle',
   appId: null,
-  deviceId: 'macos',
+  deviceId: 'ios-sim',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -57,13 +72,27 @@ function sendRpc(methodPayload: Record<string, unknown>) {
   return true;
 }
 
-async function resolveWorkspacePath(orca: OrcaWorkerContext): Promise<{ root: string; branch: string; terminalId?: string }> {
-  const ctx = await orca.host.call('workspace.readContext');
-  return {
-    root: String(ctx.worktreePath || ctx.rootPath || process.cwd()),
-    branch: String(ctx.branch || 'main'),
-    terminalId: typeof ctx.terminalId === 'string' ? ctx.terminalId : undefined,
-  };
+async function resolveWorkspacePath(
+  orca: OrcaWorkerContext
+): Promise<{ root: string; branch: string; terminalId?: string }> {
+  const rawCtx = (await orca.host.call('workspace.readContext')) as OrcaWorkspaceContext | null;
+  const branch = rawCtx?.branch || 'main';
+  const terminalId = rawCtx?.terminals?.[0]?.id;
+  let root = process.cwd();
+
+  if (rawCtx?.workspaceId) {
+    try {
+      const listRes = (await orca.host.call('workspace.list')) as OrcaWorkspaceListResponse;
+      const matched = listRes?.workspaces?.find((w) => w.id === rawCtx.workspaceId);
+      if (matched?.path) {
+        root = matched.path;
+      }
+    } catch {
+      // Fallback to cwd if workspace.list is unavailable
+    }
+  }
+
+  return { root, branch, terminalId };
 }
 
 function startWatch(worktreeRoot: string) {
@@ -95,10 +124,18 @@ function startWatch(worktreeRoot: string) {
 }
 
 export default function activate(orca: OrcaWorkerContext) {
-  orca.panels.handle('flutter.getState', () => ({
-    session,
-    logs,
-  }));
+  orca.panels.handle('flutter.getState', async () => {
+    try {
+      const { branch } = await resolveWorkspacePath(orca);
+      session.worktreeBranch = branch;
+    } catch {
+      // Ignore context lookup errors when no workspace is focused
+    }
+    return {
+      session,
+      logs,
+    };
+  });
 
   orca.panels.handle('flutter.run', async (payload) => {
     if (activeProcess) {
@@ -145,8 +182,35 @@ export default function activate(orca: OrcaWorkerContext) {
       }
     });
 
+    const errRl = readline.createInterface({ input: proc.stderr });
+    errRl.on('line', (line) => {
+      if (!line.trim()) return;
+      pushLog(
+        classifyFlutterLog(
+          line,
+          new Date().toLocaleTimeString('en-US', { hour12: false }),
+          `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+        )
+      );
+    });
+
+    proc.on('error', (err) => {
+      session.status = 'error';
+      session.appId = null;
+      activeProcess = null;
+      pushLog(
+        classifyFlutterLog(
+          `Error: Failed to spawn flutter CLI (${err.message})`,
+          new Date().toLocaleTimeString('en-US', { hour12: false }),
+          `spawn-${Date.now()}`
+        )
+      );
+    });
+
     proc.on('exit', () => {
-      session.status = 'idle';
+      if (session.status !== 'error') {
+        session.status = 'idle';
+      }
       session.appId = null;
       activeProcess = null;
     });
@@ -195,7 +259,7 @@ export default function activate(orca: OrcaWorkerContext) {
     const { terminalId } = await resolveWorkspacePath(orca);
     const prompt = formatAgentFixPrompt(entry);
     if (terminalId) {
-      await orca.host.call('terminal.sendText', { terminalId, text: prompt, submit: false });
+      await orca.host.call('terminal.sendText', { terminalId, text: prompt, enter: false });
       return { ok: true, mode: 'terminal', prompt };
     }
     await orca.host.call('notifications.show', {
