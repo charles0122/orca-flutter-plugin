@@ -1,14 +1,19 @@
 {
-  "name": "react-example",
+  "name": "orca-flutter",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "plugin:types": "orca plugin types",
+    "plugin:typecheck": "tsc -p tsconfig.plugin.json",
+    "plugin:check": "orca plugin check .",
+    "plugin:test": "orca plugin test .",
+    "plugin:build": "esbuild src/panel.tsx --bundle --format=esm --jsx=automatic --jsx-import-source=orca --external:orca --external:'orca/*' --outfile=dist/panel.js && esbuild src/worker.ts --bundle --platform=node --format=esm --external:orca --external:'orca/*' --outfile=dist/worker.js"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

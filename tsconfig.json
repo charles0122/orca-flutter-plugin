@@ -24,5 +24,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist", "orca-plugin"]
+  "exclude": ["dist", "src/panel.tsx", "src/worker.ts"]
 }
