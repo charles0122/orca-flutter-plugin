@@ -92,7 +92,7 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
     description:
       'VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.',
     engines: {
-      orca: '>=1.4.246',
+      orca: '>=1.4.274',
     },
     execution: 'trusted-worker',
     pluginApi: 1,
@@ -108,7 +108,11 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
         {
           id: `${slug}-toolbar`,
           title: displayName,
-          icon: 'zap',
+          icon: {
+            path: 'M20.077 11.231L14.692 16.615L20.077 22L13.923 22L11.616 19.692L8.538 16.615L13.923 11.23ZM13.923 2L3.923 12L7 15.078L20.077 2Z',
+            viewBox: '0 0 24 24',
+            mode: 'fill',
+          },
           entry: 'src/panel.tsx',
           ui: 'components',
         },

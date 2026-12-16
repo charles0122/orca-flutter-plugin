@@ -8,3 +8,10 @@ coverage/
 !.env.example
 .orca/
 .playwright-cli/
+
+# Flutter demo build output
+demo/.dart_tool/
+demo/build/
+demo/.flutter-plugins*
+demo/pubspec.lock
+demo/.packages

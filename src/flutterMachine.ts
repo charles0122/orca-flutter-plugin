@@ -23,8 +23,30 @@ export interface FlutterTargetOption {
   label: string;
 }
 
+export type FlutterStatus = 'idle' | 'starting' | 'running' | 'reloading' | 'error';
+export type FlutterRunMode = 'debug' | 'profile' | 'release';
+
+/**
+ * One source of truth for which debug toolbar controls can act right now.
+ * `running` — the app is attached and accepts restart / service-extension calls;
+ * `starting` — a flutter run is in flight; `busy` covers starting and reloading.
+ * Profile and release builds cannot hot reload or take service extensions.
+ */
+export function getToolbarAvailability(status: FlutterStatus, mode: FlutterRunMode = 'debug') {
+  const running = status === 'running';
+  const busy = status === 'starting' || status === 'reloading';
+  const debug = mode === 'debug';
+  return {
+    canRun: status === 'idle' || status === 'error',
+    canStop: busy || running,
+    canReload: running && debug,
+    canToggleExtension: running && debug,
+    canEditConfig: !busy && !running,
+  };
+}
+
 export interface FlutterSessionState {
-  status: 'idle' | 'starting' | 'running' | 'reloading' | 'error';
+  status: FlutterStatus;
   appId: string | null;
   deviceId: string;
   targetId: string;
@@ -33,6 +55,13 @@ export interface FlutterSessionState {
   statusMessage: string;
   wsUri: string | null;
   worktreeBranch: string;
+  /** Branch launched onto the simulator currently in view. Empty when that device is idle. */
+  runningBranch: string;
+  /** Project directory of that launch, relative to the workspace. Empty when idle. */
+  runningProject: string;
+  runMode: FlutterRunMode;
+  /** UDID of the simulator Orca has attached, when the device choice is Auto. */
+  followedDeviceId: string;
   debugPaint: boolean;
   inspectMode: boolean;
   slowAnimations: boolean;
@@ -63,10 +92,22 @@ export function hasDartMainFunction(dartSource: string): boolean {
 
 export function formatTargetLabel(projectDir: string, targetFile: string): string {
   const normalizedDir = projectDir.replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!normalizedDir || normalizedDir === '.') {
-    return targetFile;
+  const file = targetFile.replace(/\\/g, '/').replace(/^lib\//, '');
+  if (!normalizedDir || normalizedDir === '.') return file;
+  return `${normalizedDir}/${file}`;
+}
+
+/** First real branch name. Never invents `main` when the workspace did not report one. */
+export function pickWorkspaceBranch(sources: {
+  git?: string | null;
+  listed?: string | null;
+  context?: string | null;
+}): string {
+  for (const value of [sources.git, sources.listed, sources.context]) {
+    const name = value?.trim();
+    if (name && name !== 'HEAD') return name;
   }
-  return `${normalizedDir} · ${targetFile}`;
+  return '';
 }
 
 function targetPriorityScore(target: FlutterTargetOption): number {
@@ -89,8 +130,18 @@ export function sortFlutterTargets(targets: FlutterTargetOption[]): FlutterTarge
   });
 }
 
-export function buildFlutterRunArgs(deviceId: string, targetFile?: string): string[] {
+export interface FlutterRunOptions {
+  mode?: FlutterRunMode;
+  flavor?: string;
+  dartDefines?: readonly string[];
+  toolArgs?: readonly string[];
+  appArgs?: readonly string[];
+}
+
+export function buildFlutterRunArgs(deviceId: string, targetFile?: string, options?: FlutterRunOptions): string[] {
   const args = ['run', '--machine'];
+  if (options?.mode === 'profile') args.push('--profile');
+  if (options?.mode === 'release') args.push('--release');
   const normalizedTarget = targetFile?.trim().replace(/\\/g, '/');
   if (normalizedTarget && normalizedTarget !== 'lib/main.dart') {
     args.push('-t', normalizedTarget);
@@ -98,7 +149,128 @@ export function buildFlutterRunArgs(deviceId: string, targetFile?: string): stri
   if (deviceId && deviceId !== 'auto') {
     args.push('-d', deviceId);
   }
+  const flavor = options?.flavor?.trim();
+  if (flavor) args.push('--flavor', flavor);
+  for (const define of options?.dartDefines ?? []) {
+    const pair = define.trim();
+    if (pair.includes('=')) args.push(`--dart-define=${pair}`);
+  }
+  for (const toolArg of options?.toolArgs ?? []) {
+    if (toolArg.trim()) args.push(toolArg);
+  }
+  const appArgs = (options?.appArgs ?? []).filter((arg) => arg.trim());
+  if (appArgs.length > 0) args.push('--', ...appArgs);
   return args;
+}
+
+export function splitDartDefines(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.includes('='));
+}
+
+export function splitArgs(raw: string): string[] {
+  return raw
+    .split(/\s+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+/** Auto follows Orca's attached simulator. An explicit device stays pinned. */
+export function runSlotKey(deviceChoice: string, attachedUdid?: string | null): { key: string; flutterDeviceId: string } {
+  if (deviceChoice && deviceChoice !== 'auto') {
+    return { key: deviceChoice, flutterDeviceId: deviceChoice };
+  }
+  if (attachedUdid) return { key: attachedUdid, flutterDeviceId: attachedUdid };
+  return { key: 'default', flutterDeviceId: 'auto' };
+}
+
+export interface EmulatorAttachment {
+  worktreeId: string;
+  deviceUdid: string;
+  backend: string;
+}
+
+export function emulatorAttachments(sessions: unknown): EmulatorAttachment[] {
+  if (!Array.isArray(sessions)) return [];
+  const found: EmulatorAttachment[] = [];
+  for (const item of sessions) {
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    if (typeof row.deviceUdid !== 'string' || !row.deviceUdid.trim()) continue;
+    found.push({
+      worktreeId: typeof row.worktreeId === 'string' ? row.worktreeId : '',
+      deviceUdid: row.deviceUdid.trim(),
+      backend: typeof row.backend === 'string' ? row.backend : '',
+    });
+  }
+  return found;
+}
+
+export function attachmentForWorkspace(sessions: EmulatorAttachment[], workspacePath: string): EmulatorAttachment | null {
+  const norm = workspacePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!norm) return sessions[0] ?? null;
+  return (
+    sessions.find((session) => {
+      const id = session.worktreeId.replace(/\\/g, '/');
+      return id === norm || id.endsWith(`::${norm}`);
+    }) ?? null
+  );
+}
+
+export interface LaunchPreset {
+  name: string;
+  targetFile?: string;
+  mode: FlutterRunMode;
+  flavor: string;
+  dartDefines: string[];
+  toolArgs: string[];
+  appArgs: string[];
+  deviceId?: string;
+}
+
+export function parseJsonc(text: string): unknown {
+  const stripped = text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:\\])\/\/.*$/gm, '$1')
+    .replace(/,\s*([}\]])/g, '$1');
+  return JSON.parse(stripped);
+}
+
+export function parseLaunchConfigurations(raw: unknown): LaunchPreset[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const configs = (raw as { configurations?: unknown }).configurations;
+  if (!Array.isArray(configs)) return [];
+  const presets: LaunchPreset[] = [];
+  for (const item of configs) {
+    if (!item || typeof item !== 'object') continue;
+    const config = item as Record<string, unknown>;
+    if (config.request && config.request !== 'launch') continue;
+    if (config.type && config.type !== 'dart') continue;
+    if (typeof config.name !== 'string' || !config.name.trim()) continue;
+    const mode: FlutterRunMode =
+      config.flutterMode === 'profile' || config.flutterMode === 'release' ? config.flutterMode : 'debug';
+    const defines: string[] = [];
+    if (config.dartDefine && typeof config.dartDefine === 'object' && !Array.isArray(config.dartDefine)) {
+      for (const [key, value] of Object.entries(config.dartDefine as Record<string, unknown>)) {
+        defines.push(`${key}=${String(value)}`);
+      }
+    }
+    const strings = (value: unknown) =>
+      Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '') : [];
+    presets.push({
+      name: config.name.trim(),
+      ...(typeof config.program === 'string' ? { targetFile: config.program.replace(/\\/g, '/') } : {}),
+      mode,
+      flavor: typeof config.flavor === 'string' ? config.flavor.trim() : '',
+      dartDefines: defines,
+      toolArgs: strings(config.toolArgs),
+      appArgs: strings(config.args),
+      ...(typeof config.deviceId === 'string' && config.deviceId.trim() ? { deviceId: config.deviceId.trim() } : {}),
+    });
+  }
+  return presets;
 }
 
 /**
@@ -239,8 +411,7 @@ export function parseDevicesJson(rawOutput: string): FlutterDeviceOption[] {
     const options: FlutterDeviceOption[] = [];
     for (const item of parsed) {
       if (item && typeof item.id === 'string' && typeof item.name === 'string') {
-        const platform = typeof item.targetPlatform === 'string' ? ` (${item.targetPlatform})` : '';
-        options.push({ id: item.id, label: `${item.name}${platform}` });
+        options.push({ id: item.id, label: item.name });
       }
     }
     return options;
@@ -274,8 +445,19 @@ export function classifyFlutterLog(
     };
   }
 
+  const buildFailure =
+    /^error\b/i.test(rawMessage) ||
+    /(?:^|\s)error:/i.test(rawMessage) ||
+    /could not build\b/i.test(rawMessage) ||
+    /failed to build\b/i.test(rawMessage) ||
+    /\bbuild failed\b/i.test(rawMessage) ||
+    /target integrity\b/i.test(rawMessage);
+  const streamCategory = options?.defaultCategory;
+  const genericStream = !streamCategory || streamCategory === 'Stdout' || streamCategory === 'Stderr' || streamCategory === 'Flutter';
+
   if (
     options?.forceError ||
+    buildFailure ||
     /EXCEPTION CAUGHT BY/i.test(rawMessage) ||
     /Error:/i.test(rawMessage) ||
     /Unhandled Exception/i.test(rawMessage) ||
@@ -291,7 +473,18 @@ export function classifyFlutterLog(
       id,
       timestamp,
       severity: 'error',
-      category: options?.defaultCategory || 'Runtime Exception',
+      category: buildFailure && genericStream ? 'Build' : streamCategory || 'Runtime Exception',
+      message: rawMessage.trim(),
+      ...fileRefProp,
+    };
+  }
+
+  if (/^(?:warning|warn)\b/i.test(rawMessage.trim()) || /(?:^|\s)warning:/i.test(rawMessage)) {
+    return {
+      id,
+      timestamp,
+      severity: 'warning',
+      category: genericStream ? 'Warning' : streamCategory || 'Warning',
       message: rawMessage.trim(),
       ...fileRefProp,
     };

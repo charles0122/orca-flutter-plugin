@@ -4,9 +4,10 @@ VS Code-grade **Debug Toolbar**, **Agentic Auto Hot Reload / Hot Restart**, and 
 
 ## Repository Layout
 - `orca-plugin.json` — Orca Manifest v2 (`trusted-worker` + Declarative UI `"ui": "components"`).
-- `src/panel.tsx` — Native Orca Declarative UI panel (`Card`, `Select`, `Switch`, `Tabs`, `Badge`, `Button`).
+- `src/panel.tsx` — Native Orca Declarative UI panel styled like the VS Code debug toolbar: an icon strip where only the actions that can run right now are coloured, plus a compact output/diagnostics list.
 - `src/worker.ts` — Trusted worker spawning `flutter run --machine`, watching `lib/` for agent edits, and bridging diagnostics via `terminal.sendText`.
 - `src/flutterMachine.ts` — Pure TypeScript JSON-RPC parser, file-change classifier, and diagnostic formatter.
+- `demo/` — Tiny Flutter app (iOS/macOS/web runners included) for trying the toolbar end to end; flip **Break the layout** to feed the Diagnostics tab.
 - `workbench/` — Optional interactive web preview & plugin ZIP exporter (runs via `npm run dev`).
 
 ## Install in Orca
