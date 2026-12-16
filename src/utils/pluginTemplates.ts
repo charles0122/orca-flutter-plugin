@@ -1,0 +1,680 @@
+export interface PluginNameCandidate {
+  name: string;
+  slug: string;
+  tagline: string;
+  positioning: string;
+  reason: string;
+}
+
+export interface PluginConfig {
+  name: string;
+  slug: string;
+  enableAutoReload: boolean;
+  enableDartMcp: boolean;
+  enableWidgetInspectPrompt: boolean;
+  enableEnvOverrides: boolean;
+}
+
+export interface GeneratedPluginFile {
+  path: string;
+  language: 'json' | 'typescript' | 'markdown';
+  summary: string;
+  content: string;
+}
+
+export const RECOMMENDED_PLUGIN_NAMES: PluginNameCandidate[] = [
+  {
+    name: 'FlutterPilot',
+    slug: 'flutter-pilot',
+    tagline: 'Agentic Debug Toolbar & Live Sync for Flutter in Orca',
+    positioning: '默认推荐 · 工具与副驾驶感兼具',
+    reason:
+      '一眼看懂是给 Flutter 做领航/副驾驶的，既涵盖 Debug Toolbar 人工操控，又贴合 Orca 多 Agent 协同的语境，社区辨识度最高。',
+  },
+  {
+    name: 'DartPulse',
+    slug: 'dart-pulse',
+    tagline: 'Instant Hot Reload, VM Service & DTD Bridge for Orca',
+    positioning: '极客向 · 强调“实时脉搏/热重载速度”',
+    reason:
+      'Pulse 呼应 Hot Reload 的毫秒级心跳与实时运行时反馈，简短好记，适合扩展到纯 Dart 后端或命令行项目。',
+  },
+  {
+    name: 'HotFin',
+    slug: 'hot-fin',
+    tagline: 'Hot Reload & Simulator Toolbar for Orca ADE',
+    positioning: '品牌联想 · Orca（虎鲸鳍）+ Hot Reload',
+    reason:
+      '巧妙把 Orca（虎鲸背鳍 Fin）和 Flutter 的 Hot Reload 融成一个双关词，在 ModYourOrca 插件市场里非常有记忆点。',
+  },
+  {
+    name: 'FlutterWing',
+    slug: 'flutter-wing',
+    tagline: 'VS Code-Grade Debug Toolbar & Agent Auto-Reload',
+    positioning: '轻量工具 · 直观补全模拟器缺失能力',
+    reason:
+      'Wing 既有 Flutter 翅膀的意象，也有“僚机（Wingman）”含义，适合定位成模拟器旁边的轻量悬浮工具栏。',
+  },
+  {
+    name: 'OrcaFlutter',
+    slug: 'orca-flutter',
+    tagline: 'Official-Style Flutter & Dart Toolkit for Orca Worktrees',
+    positioning: '直白搜索友好 · 社区检索第一名',
+    reason:
+      '用户在市场搜 Flutter 时命中率 100%，零理解成本，非常适合作为功能最全的一站式套件名。',
+  },
+];
+
+export function toPluginSlug(name: string): string {
+  const cleaned = name
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'flutter-pilot';
+}
+
+export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFile[] {
+  const slug = toPluginSlug(config.slug || config.name);
+  const displayName = config.name.trim() || 'FlutterPilot';
+
+  const manifest = {
+    manifestVersion: 2,
+    id: slug,
+    name: displayName,
+    version: '0.1.0',
+    description:
+      'VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.',
+    engines: {
+      orca: '>=1.4.246',
+    },
+    execution: 'trusted-worker',
+    pluginApi: 1,
+    main: 'src/worker.ts',
+    capabilities: [
+      'workspace:read',
+      'terminal:send',
+      'storage:own',
+      'notifications:show',
+    ],
+    contributes: {
+      panels: [
+        {
+          id: `${slug}-toolbar`,
+          title: displayName,
+          entry: 'src/panel.tsx',
+          ui: 'components',
+        },
+      ],
+    },
+  };
+
+  const pkgJson = {
+    name: slug,
+    version: '0.1.0',
+    private: true,
+    type: 'module',
+    scripts: {
+      typecheck: 'tsc -p .',
+      check: 'orca plugin check .',
+      test: 'orca plugin test .',
+      'build:panel':
+        "esbuild src/panel.tsx --bundle --format=esm --jsx=automatic --jsx-import-source=orca --external:orca --external:'orca/*' --outfile=dist/panel.js",
+      'build:worker':
+        "esbuild src/worker.ts --bundle --platform=node --format=esm --external:orca --external:'orca/*' --outfile=dist/worker.js",
+      build: 'npm run typecheck && npm run build:panel && npm run build:worker',
+    },
+    devDependencies: {
+      esbuild: '^0.25.0',
+      typescript: '^5.8.0',
+    },
+  };
+
+  const tsconfig = {
+    extends: './.orca/types/tsconfig.json',
+    compilerOptions: {
+      target: 'ES2022',
+      module: 'ESNext',
+      moduleResolution: 'bundler',
+      jsx: 'react-jsx',
+      jsxImportSource: 'orca',
+      strict: true,
+      noEmit: true,
+    },
+    include: ['src'],
+  };
+
+  const workerTs = `import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import {
+  buildRestartCommand,
+  buildServiceExtensionCommand,
+  classifyFileChange,
+  classifyFlutterLog,
+  formatAgentFixPrompt,
+  parseMachineLine,
+  type FlutterLogEntry,
+  type FlutterSessionState,
+} from './flutterMachine';
+
+interface OrcaWorkerContext {
+  host: {
+    call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
+  panels: {
+    handle: (action: string, handler: (payload?: Record<string, unknown>) => Promise<unknown> | unknown) => void;
+  };
+}
+
+let activeProcess: ChildProcessWithoutNullStreams | null = null;
+let fsWatcher: fs.FSWatcher | null = null;
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let rpcSeq = 1;
+
+const session: FlutterSessionState = {
+  status: 'idle',
+  appId: null,
+  deviceId: 'ios-sim',
+  wsUri: null,
+  worktreeBranch: 'main',
+  debugPaint: false,
+  inspectMode: false,
+  slowAnimations: false,
+  perfOverlay: false,
+  darkModeOverride: false,
+  textScale: 1.0,
+  lastReloadMs: null,
+};
+
+let logs: FlutterLogEntry[] = [];
+
+function sendRpc(payload: Record<string, unknown>) {
+  if (!activeProcess || activeProcess.killed) return false;
+  activeProcess.stdin.write(\`\${JSON.stringify([payload])}\\n\`);
+  return true;
+}
+
+${
+  config.enableAutoReload
+    ? `function startAutoReloadWatch(worktreeRoot: string) {
+  fsWatcher?.close();
+  const libDir = path.join(worktreeRoot, 'lib');
+  if (!fs.existsSync(libDir)) return;
+
+  fsWatcher = fs.watch(libDir, { recursive: true }, (_event, filename) => {
+    if (!filename || session.status !== 'running' || !session.appId) return;
+    const fullPath = path.join(libDir, filename.toString());
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      let content: string | undefined;
+      try {
+        content = fs.readFileSync(fullPath, 'utf8');
+      } catch {
+        content = undefined;
+      }
+      const action = classifyFileChange(fullPath, content);
+      if (action === 'hot-reload' && session.appId) {
+        sendRpc(buildRestartCommand(rpcSeq++, session.appId, false, 'agent-auto-reload'));
+      } else if (action === 'hot-restart' && session.appId) {
+        sendRpc(buildRestartCommand(rpcSeq++, session.appId, true, 'structural-change'));
+      }
+    }, 400);
+  });
+}`
+    : `// Auto-reload file watch disabled by configuration`
+}
+
+export default function activate(orca: OrcaWorkerContext) {
+  orca.panels.handle('flutter.getState', () => ({ session, logs }));
+
+  orca.panels.handle('flutter.run', async (payload) => {
+    if (activeProcess) {
+      activeProcess.kill('SIGTERM');
+      activeProcess = null;
+    }
+    const ctx = await orca.host.call('workspace.readContext');
+    const root = String(ctx.worktreePath || ctx.rootPath || process.cwd());
+    session.worktreeBranch = String(ctx.branch || 'main');
+    session.deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId : session.deviceId;
+    session.status = 'starting';
+
+    const proc = spawn('flutter', ['run', '--machine', '-d', session.deviceId], {
+      cwd: root,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    activeProcess = proc;
+${config.enableAutoReload ? '    startAutoReloadWatch(root);' : ''}
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      for (const evt of parseMachineLine(line)) {
+        if (evt.event === 'app.start' && evt.params?.appId) session.appId = String(evt.params.appId);
+        if (evt.event === 'app.debugPort' && evt.params?.wsUri) session.wsUri = String(evt.params.wsUri);
+        if (evt.event === 'app.started') session.status = 'running';
+        if (evt.event === 'app.log' && typeof evt.params?.log === 'string') {
+          logs = [
+            classifyFlutterLog(
+              evt.params.log,
+              new Date().toLocaleTimeString('en-US', { hour12: false }),
+              \`log-\${Date.now()}\`
+            ),
+            ...logs,
+          ].slice(0, 120);
+        }
+        if (evt.event === 'app.stop') {
+          session.status = 'idle';
+          session.appId = null;
+        }
+      }
+    });
+
+    return { ok: true, branch: session.worktreeBranch, session, logs };
+  });
+
+  orca.panels.handle('flutter.stop', () => {
+    fsWatcher?.close();
+    activeProcess?.kill('SIGTERM');
+    activeProcess = null;
+    session.status = 'idle';
+    session.appId = null;
+    return { ok: true, session, logs };
+  });
+
+  orca.panels.handle('flutter.reload', (payload) => {
+    if (!session.appId) return { ok: false, session, logs };
+    const fullRestart = Boolean(payload?.fullRestart);
+    return { ok: sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar')), session, logs };
+  });
+
+  orca.panels.handle('flutter.toggleExtension', (payload) => {
+    if (!session.appId) return { ok: false, session, logs };
+    const ext = String(payload?.extension || '');
+    const params = (payload?.params as Record<string, unknown>) || {};
+    const ok = sendRpc(buildServiceExtensionCommand(rpcSeq++, session.appId, ext, params));
+    if (ext === 'ext.flutter.debugPaint') session.debugPaint = Boolean(params.enabled);
+    if (ext === 'ext.flutter.inspector.show') session.inspectMode = Boolean(params.enabled);
+    if (ext === 'ext.flutter.timeDilation') session.slowAnimations = Number(params.timeDilation) > 1;
+    if (ext === 'ext.flutter.brightnessOverride') session.darkModeOverride = params.value === 'Brightness.dark';
+    return { ok, session, logs };
+  });
+${
+  config.enableWidgetInspectPrompt
+    ? `
+  orca.panels.handle('flutter.askAgent', async (payload) => {
+    const entry = payload?.entry as FlutterLogEntry | undefined;
+    if (!entry) return { ok: false, mode: 'none' };
+    const ctx = await orca.host.call('workspace.readContext');
+    const prompt = formatAgentFixPrompt(entry);
+    if (typeof ctx.terminalId === 'string') {
+      await orca.host.call('terminal.sendText', { terminalId: ctx.terminalId, text: prompt, submit: false });
+      return { ok: true, mode: 'terminal', prompt };
+    }
+    await orca.host.call('notifications.show', {
+      title: '${displayName}',
+      body: '未检测到终端会话，已生成修复上下文供复制到原生对话。',
+    });
+    return { ok: true, mode: 'clipboard', prompt };
+  });`
+    : ''
+}
+}
+`;
+
+  const panelTsx = `import {
+  atom,
+  plugin,
+  read,
+  set,
+  Badge,
+  Button,
+  Card,
+  Row,
+  Select,
+  Stack,
+  Switch,
+  Tabs,
+  Text,
+} from 'orca';
+import type { FlutterLogEntry, FlutterSessionState } from './flutterMachine';
+
+const sessionAtom = atom<FlutterSessionState>('${slug}.session', {
+  status: 'idle',
+  appId: null,
+  deviceId: 'ios-sim',
+  wsUri: null,
+  worktreeBranch: 'main',
+  debugPaint: false,
+  inspectMode: false,
+  slowAnimations: false,
+  perfOverlay: false,
+  darkModeOverride: false,
+  textScale: 1.0,
+  lastReloadMs: null,
+});
+
+const logsAtom = atom<FlutterLogEntry[]>('${slug}.logs', []);
+const activeTabAtom = atom<string>('${slug}.tab', 'toolbar');
+const noticeAtom = atom<string>('${slug}.notice', '');
+
+async function callWorker(action: string, params: Record<string, unknown> = {}) {
+  const res = (await plugin.request(action, params, { timeoutMs: 15000 })) as {
+    session?: FlutterSessionState;
+    logs?: FlutterLogEntry[];
+    mode?: string;
+  };
+  if (res?.session) set(sessionAtom, res.session);
+  if (Array.isArray(res?.logs)) set(logsAtom, res.logs);
+  return res;
+}
+
+export default function ${displayName.replace(/[^A-Za-z0-9]/g, '') || 'OrcaFlutter'}Panel() {
+  const state = read(sessionAtom);
+  const logs = read(logsAtom);
+  const tab = read(activeTabAtom);
+  const notice = read(noticeAtom);
+  const isRunning = state.status === 'running' || state.status === 'reloading';
+  const issues = logs.filter((item) => item.severity === 'error' || item.severity === 'warning');
+
+  return (
+    <Stack gap="md">
+      <Card title={\`${displayName} · \${state.worktreeBranch}\`} description="Flutter Debug Companion">
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Text>Session</Text>
+            <Badge tone={isRunning ? 'success' : 'neutral'} text={state.status} />
+          </Row>
+
+          <Row gap="xs" align="center">
+            <Select
+              value={state.deviceId}
+              options={[
+                { label: 'iOS Simulator', value: 'ios-sim' },
+                { label: 'Android Emulator', value: 'android-emu' },
+                { label: 'macOS Desktop', value: 'macos' },
+              ]}
+              onChange={(deviceId: string) => set(sessionAtom, { ...state, deviceId })}
+            />
+            {!isRunning ? (
+              <Button variant="solid" tone="accent" onPress={() => callWorker('flutter.run', { deviceId: state.deviceId })}>
+                Run
+              </Button>
+            ) : (
+              <Button variant="outline" tone="danger" onPress={() => callWorker('flutter.stop')}>
+                Stop
+              </Button>
+            )}
+          </Row>
+
+          <Row gap="xs">
+            <Button variant="solid" tone="accent" disabled={!isRunning} onPress={() => callWorker('flutter.reload', { fullRestart: false })}>
+              Hot Reload
+            </Button>
+            <Button variant="outline" tone="neutral" disabled={!isRunning} onPress={() => callWorker('flutter.reload', { fullRestart: true })}>
+              Hot Restart
+            </Button>
+            <Button variant="ghost" tone="neutral" onPress={() => callWorker('flutter.getState')}>
+              Refresh
+            </Button>
+          </Row>
+        </Stack>
+      </Card>
+
+      <Tabs
+        value={tab}
+        onChange={(next: string) => set(activeTabAtom, next)}
+        tabs={[
+          { id: 'toolbar', label: 'Debug Toggles' },
+          { id: 'issues', label: \`Diagnostics (\${issues.length})\` },
+        ]}
+      />
+
+      {tab === 'toolbar' ? (
+        <Card>
+          <Stack gap="sm">
+            <Switch
+              label="Widget Inspector"
+              checked={state.inspectMode}
+              disabled={!isRunning}
+              onChange={(enabled: boolean) =>
+                callWorker('flutter.toggleExtension', {
+                  extension: 'ext.flutter.inspector.show',
+                  params: { enabled },
+                })
+              }
+            />
+            <Switch
+              label="Debug Paint"
+              checked={state.debugPaint}
+              disabled={!isRunning}
+              onChange={(enabled: boolean) =>
+                callWorker('flutter.toggleExtension', {
+                  extension: 'ext.flutter.debugPaint',
+                  params: { enabled },
+                })
+              }
+            />
+            <Switch
+              label="Slow Animations"
+              checked={state.slowAnimations}
+              disabled={!isRunning}
+              onChange={(enabled: boolean) =>
+                callWorker('flutter.toggleExtension', {
+                  extension: 'ext.flutter.timeDilation',
+                  params: { timeDilation: enabled ? 5.0 : 1.0 },
+                })
+              }
+            />
+${
+  config.enableEnvOverrides
+    ? `            <Switch
+              label="Dark Brightness"
+              checked={state.darkModeOverride}
+              disabled={!isRunning}
+              onChange={(enabled: boolean) =>
+                callWorker('flutter.toggleExtension', {
+                  extension: 'ext.flutter.brightnessOverride',
+                  params: { value: enabled ? 'Brightness.dark' : 'Brightness.light' },
+                })
+              }
+            />`
+    : ''
+}
+          </Stack>
+        </Card>
+      ) : (
+        <Stack gap="sm">
+          {notice ? <Text>{notice}</Text> : null}
+          {issues.map((entry) => (
+            <Card key={entry.id}>
+              <Stack gap="xs">
+                <Row justify="between" align="center">
+                  <Badge tone={entry.severity === 'error' ? 'danger' : 'warning'} text={entry.category} />
+                  <Text>{entry.timestamp}</Text>
+                </Row>
+                <Text>{entry.message}</Text>
+${
+  config.enableWidgetInspectPrompt
+    ? `                <Button
+                  variant="outline"
+                  tone="accent"
+                  onPress={async () => {
+                    const res = await callWorker('flutter.askAgent', { entry });
+                    set(noticeAtom, res?.mode === 'terminal' ? '已注入当前 Orca 终端输入框' : '未检测到终端会话，请查看通知');
+                  }}
+                >
+                  发送到 Orca 终端对话
+                </Button>`
+    : ''
+}
+              </Stack>
+            </Card>
+          ))}
+        </Stack>
+      )}
+    </Stack>
+  );
+}
+`;
+
+  const flutterMachineCode = `export type ReloadAction = 'hot-reload' | 'hot-restart' | 'pub-get' | 'build-runner' | 'ignore';
+export type LogSeverity = 'info' | 'reload' | 'warning' | 'error';
+
+export interface FlutterLogEntry {
+  id: string;
+  timestamp: string;
+  severity: LogSeverity;
+  category: string;
+  message: string;
+  fileRef?: string;
+}
+
+export interface FlutterSessionState {
+  status: 'idle' | 'starting' | 'running' | 'reloading' | 'error';
+  appId: string | null;
+  deviceId: string;
+  wsUri: string | null;
+  worktreeBranch: string;
+  debugPaint: boolean;
+  inspectMode: boolean;
+  slowAnimations: boolean;
+  perfOverlay: boolean;
+  darkModeOverride: boolean;
+  textScale: number;
+  lastReloadMs: number | null;
+}
+
+export function parseMachineLine(line: string) {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('[')) return [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x.event === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function classifyFileChange(filePath: string, changedContent?: string): ReloadAction {
+  const normalized = filePath.replace(/\\\\/g, '/').toLowerCase();
+  if (normalized.includes('/.dart_tool/') || normalized.includes('/build/') || normalized.endsWith('.log')) return 'ignore';
+  if (normalized.endsWith('pubspec.yaml') || normalized.endsWith('pubspec.lock')) return 'pub-get';
+  if (normalized.endsWith('.g.dart') || normalized.endsWith('.freezed.dart')) return 'ignore';
+  if (changedContent && (changedContent.includes('@freezed') || changedContent.includes('@JsonSerializable') || changedContent.includes('@riverpod'))) {
+    return 'build-runner';
+  }
+  if (normalized.endsWith('.dart')) {
+    if (normalized.endsWith('/main.dart') || (changedContent && (/\\bvoid\\s+main\\s*\\(/.test(changedContent) || /\\binitState\\s*\\(/.test(changedContent)))) {
+      return 'hot-restart';
+    }
+    return 'hot-reload';
+  }
+  if (normalized.includes('/assets/') || normalized.endsWith('.arb') || normalized.endsWith('.json')) return 'hot-restart';
+  return 'ignore';
+}
+
+export function buildRestartCommand(requestId: number, appId: string, fullRestart: boolean, reason = 'agent-auto-sync') {
+  return { id: requestId, method: 'app.restart', params: { appId, fullRestart, pause: false, reason } };
+}
+
+export function buildServiceExtensionCommand(requestId: number, appId: string, extensionMethod: string, params: Record<string, unknown>) {
+  return { id: requestId, method: 'app.callServiceExtension', params: { appId, methodName: extensionMethod, params } };
+}
+
+export function classifyFlutterLog(rawMessage: string, timestamp: string, id: string): FlutterLogEntry {
+  const fileMatch = rawMessage.match(/(lib\\/[^\\s:]+\\.dart:\\d+(?::\\d+)?)/);
+  if (/RenderFlex overflowed by ([\\d.]+) pixels/i.test(rawMessage)) {
+    return { id, timestamp, severity: 'warning', category: 'Layout Overflow', message: rawMessage.trim(), fileRef: fileMatch?.[1] };
+  }
+  if (/EXCEPTION CAUGHT BY|Error:|Unhandled Exception/i.test(rawMessage)) {
+    return { id, timestamp, severity: 'error', category: 'Runtime Exception', message: rawMessage.trim(), fileRef: fileMatch?.[1] };
+  }
+  if (/Reloaded \\d+ of \\d+ libraries|Restarted application/i.test(rawMessage)) {
+    return { id, timestamp, severity: 'reload', category: 'Hot Sync', message: rawMessage.trim() };
+  }
+  return { id, timestamp, severity: 'info', category: 'Flutter', message: rawMessage.trim(), fileRef: fileMatch?.[1] };
+}
+
+export function formatAgentFixPrompt(entry: FlutterLogEntry): string {
+  const locationHint = entry.fileRef ? \`\\nLocation: \${entry.fileRef}\` : '';
+  return [\`Please fix this Flutter \${entry.category.toLowerCase()} and trigger a hot reload:\${locationHint}\`, '', '\`\`\`text', entry.message, '\`\`\`'].join('\\n');
+}
+`;
+
+  const mcpSnippet = config.enableDartMcp
+    ? `
+## Dart MCP Server (Agentic Runtime Bridge)
+Add this to your Orca / Claude Code MCP config (requires Dart SDK 3.9+):
+\`\`\`json
+{
+  "mcpServers": {
+    "dart": {
+      "command": "dart",
+      "args": ["mcp-server", "--force-roots-fallback"]
+    }
+  }
+}
+\`\`\`
+`
+    : '';
+
+  const readme = `# ${displayName}
+
+Orca ADE plugin (\`${slug}\`) providing a VS Code-style Flutter Debug Toolbar, Worktree-scoped file-watch Auto Hot Reload, and structured diagnostics.
+
+## Quick Verification
+\`\`\`bash
+orca plugin types
+npm run typecheck
+orca plugin check .
+orca plugin test .
+\`\`\`
+${mcpSnippet}`;
+
+  return [
+    {
+      path: 'orca-plugin.json',
+      language: 'json',
+      summary: 'Orca 插件清单（trusted-worker + Component Catalog 声明）',
+      content: JSON.stringify(manifest, null, 2),
+    },
+    {
+      path: 'src/panel.tsx',
+      language: 'typescript',
+      summary: 'Orca Component Catalog 面板（Debug Toolbar + 异常诊断）',
+      content: panelTsx,
+    },
+    {
+      path: 'src/worker.ts',
+      language: 'typescript',
+      summary: 'Orca Trusted Worker（托管 flutter run --machine 与防抖热重载）',
+      content: workerTs,
+    },
+    {
+      path: 'src/flutterMachine.ts',
+      language: 'typescript',
+      summary: '纯逻辑模块（JSON-RPC 协议解析、变更分类、VM Service 指令构造）',
+      content: flutterMachineCode,
+    },
+    {
+      path: 'package.json',
+      language: 'json',
+      summary: '插件构建、类型校验与 Orca 测试脚本',
+      content: JSON.stringify(pkgJson, null, 2),
+    },
+    {
+      path: 'tsconfig.json',
+      language: 'json',
+      summary: '继承 .orca/types/tsconfig.json 与 jsxImportSource=orca',
+      content: JSON.stringify(tsconfig, null, 2),
+    },
+    {
+      path: 'README.md',
+      language: 'markdown',
+      summary: '本地开发验证与 Dart MCP 联动说明',
+      content: readme,
+    },
+  ];
+}

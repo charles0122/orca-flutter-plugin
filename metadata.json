@@ -1,0 +1,6 @@
+{
+  "name": "FlutterPilot - Orca Flutter Plugin Studio",
+  "description": "Orca ADE plugin scaffold and interactive Flutter Debug Toolbar & Agentic Hot Reload workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

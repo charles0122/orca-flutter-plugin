@@ -1,0 +1,18 @@
+{
+  "name": "orca-flutter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p .",
+    "check": "orca plugin check .",
+    "test": "orca plugin test .",
+    "build:panel": "esbuild src/panel.tsx --bundle --format=esm --jsx=automatic --jsx-import-source=orca --external:orca --external:'orca/*' --outfile=dist/panel.js",
+    "build:worker": "esbuild src/worker.ts --bundle --platform=node --format=esm --external:orca --external:'orca/*' --outfile=dist/worker.js",
+    "build": "npm run typecheck && npm run build:panel && npm run build:worker"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

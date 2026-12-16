@@ -1,0 +1,207 @@
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import {
+  buildRestartCommand,
+  buildServiceExtensionCommand,
+  classifyFileChange,
+  classifyFlutterLog,
+  formatAgentFixPrompt,
+  parseMachineLine,
+  type FlutterLogEntry,
+  type FlutterSessionState,
+} from './flutterMachine';
+
+interface OrcaWorkerContext {
+  host: {
+    call: (method: string, params?: Record<string, unknown>) => Promise<Record<string, unknown>>;
+  };
+  panels: {
+    handle: (action: string, handler: (payload?: Record<string, unknown>) => Promise<unknown> | unknown) => void;
+  };
+  storage?: {
+    set?: (key: string, value: unknown) => Promise<void>;
+  };
+}
+
+let activeProcess: ChildProcessWithoutNullStreams | null = null;
+let fsWatcher: fs.FSWatcher | null = null;
+let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+let rpcSeq = 1;
+
+const session: FlutterSessionState = {
+  status: 'idle',
+  appId: null,
+  deviceId: 'macos',
+  wsUri: null,
+  worktreeBranch: 'main',
+  debugPaint: false,
+  inspectMode: false,
+  slowAnimations: false,
+  perfOverlay: false,
+  darkModeOverride: false,
+  textScale: 1.0,
+  lastReloadMs: null,
+};
+
+let logs: FlutterLogEntry[] = [];
+
+function pushLog(entry: FlutterLogEntry) {
+  logs = [entry, ...logs].slice(0, 120);
+}
+
+function sendRpc(methodPayload: Record<string, unknown>) {
+  if (!activeProcess || activeProcess.killed) return false;
+  activeProcess.stdin.write(`${JSON.stringify([methodPayload])}\n`);
+  return true;
+}
+
+async function resolveWorkspacePath(orca: OrcaWorkerContext): Promise<{ root: string; branch: string; terminalId?: string }> {
+  const ctx = await orca.host.call('workspace.readContext');
+  return {
+    root: String(ctx.worktreePath || ctx.rootPath || process.cwd()),
+    branch: String(ctx.branch || 'main'),
+    terminalId: typeof ctx.terminalId === 'string' ? ctx.terminalId : undefined,
+  };
+}
+
+function startWatch(worktreeRoot: string) {
+  fsWatcher?.close();
+  const libDir = path.join(worktreeRoot, 'lib');
+  if (!fs.existsSync(libDir)) return;
+
+  fsWatcher = fs.watch(libDir, { recursive: true }, (_eventType, filename) => {
+    if (!filename || session.status !== 'running' || !session.appId) return;
+    const fullPath = path.join(libDir, filename.toString());
+
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      let content: string | undefined;
+      try {
+        content = fs.readFileSync(fullPath, 'utf8');
+      } catch {
+        content = undefined;
+      }
+
+      const action = classifyFileChange(fullPath, content);
+      if (action === 'hot-reload' && session.appId) {
+        sendRpc(buildRestartCommand(rpcSeq++, session.appId, false, 'agent-file-watch'));
+      } else if (action === 'hot-restart' && session.appId) {
+        sendRpc(buildRestartCommand(rpcSeq++, session.appId, true, 'structural-change'));
+      }
+    }, 400);
+  });
+}
+
+export default function activate(orca: OrcaWorkerContext) {
+  orca.panels.handle('flutter.getState', () => ({
+    session,
+    logs,
+  }));
+
+  orca.panels.handle('flutter.run', async (payload) => {
+    if (activeProcess) {
+      activeProcess.kill('SIGTERM');
+      activeProcess = null;
+    }
+
+    const { root, branch } = await resolveWorkspacePath(orca);
+    const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId : session.deviceId;
+    session.deviceId = deviceId;
+    session.worktreeBranch = branch;
+    session.status = 'starting';
+    session.appId = null;
+
+    const proc = spawn('flutter', ['run', '--machine', '-d', deviceId], {
+      cwd: root,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    activeProcess = proc;
+    startWatch(root);
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      const events = parseMachineLine(line);
+      for (const evt of events) {
+        if (evt.event === 'app.start' && evt.params?.appId) {
+          session.appId = String(evt.params.appId);
+        } else if (evt.event === 'app.debugPort' && evt.params?.wsUri) {
+          session.wsUri = String(evt.params.wsUri);
+        } else if (evt.event === 'app.started') {
+          session.status = 'running';
+        } else if (evt.event === 'app.log' && typeof evt.params?.log === 'string') {
+          pushLog(
+            classifyFlutterLog(
+              evt.params.log,
+              new Date().toLocaleTimeString('en-US', { hour12: false }),
+              `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+            )
+          );
+        } else if (evt.event === 'app.stop') {
+          session.status = 'idle';
+          session.appId = null;
+        }
+      }
+    });
+
+    proc.on('exit', () => {
+      session.status = 'idle';
+      session.appId = null;
+      activeProcess = null;
+    });
+
+    return { ok: true, branch, deviceId, session, logs };
+  });
+
+  orca.panels.handle('flutter.stop', () => {
+    fsWatcher?.close();
+    fsWatcher = null;
+    if (activeProcess) {
+      activeProcess.kill('SIGTERM');
+      activeProcess = null;
+    }
+    session.status = 'idle';
+    session.appId = null;
+    return { ok: true, session, logs };
+  });
+
+  orca.panels.handle('flutter.reload', (payload) => {
+    if (!session.appId) return { ok: false, reason: 'No active Flutter session', session, logs };
+    const fullRestart = Boolean(payload?.fullRestart);
+    const t0 = Date.now();
+    const sent = sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar'));
+    session.lastReloadMs = Date.now() - t0;
+    return { ok: sent, fullRestart, session, logs };
+  });
+
+  orca.panels.handle('flutter.toggleExtension', (payload) => {
+    if (!session.appId) return { ok: false, reason: 'No active Flutter session', session, logs };
+    const ext = String(payload?.extension || '');
+    const params = (payload?.params as Record<string, unknown>) || {};
+    const sent = sendRpc(buildServiceExtensionCommand(rpcSeq++, session.appId, ext, params));
+
+    if (ext === 'ext.flutter.debugPaint') session.debugPaint = Boolean(params.enabled);
+    if (ext === 'ext.flutter.inspector.show') session.inspectMode = Boolean(params.enabled);
+    if (ext === 'ext.flutter.timeDilation') session.slowAnimations = Number(params.timeDilation) > 1;
+    if (ext === 'ext.flutter.brightnessOverride') session.darkModeOverride = params.value === 'Brightness.dark';
+
+    return { ok: sent, session, logs };
+  });
+
+  orca.panels.handle('flutter.askAgent', async (payload) => {
+    const entry = payload?.entry as FlutterLogEntry | undefined;
+    if (!entry) return { ok: false, mode: 'none' };
+    const { terminalId } = await resolveWorkspacePath(orca);
+    const prompt = formatAgentFixPrompt(entry);
+    if (terminalId) {
+      await orca.host.call('terminal.sendText', { terminalId, text: prompt, submit: false });
+      return { ok: true, mode: 'terminal', prompt };
+    }
+    await orca.host.call('notifications.show', {
+      title: 'OrcaFlutter',
+      body: '未检测到终端会话，已生成修复上下文供复制到原生对话。',
+    });
+    return { ok: true, mode: 'clipboard', prompt };
+  });
+}
