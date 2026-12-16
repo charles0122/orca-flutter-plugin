@@ -56,9 +56,11 @@ test('generateOrcaPluginFiles and buildZipBytes create valid archive with PK sig
   assert.ok(manifestFile);
   const parsedManifest = JSON.parse(manifestFile.content) as {
     id: string;
+    version: string;
     capabilities: Array<{ kind: string }>;
   };
   assert.equal(parsedManifest.id, 'hot-fin');
+  assert.equal(parsedManifest.version, '0.2.0');
   assert.deepEqual(parsedManifest.capabilities[0], { kind: 'workspace:read' });
 
   const panelFile = files.find((f) => f.path === 'src/panel.tsx');

@@ -88,7 +88,7 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
     manifestVersion: 2,
     id: slug,
     name: displayName,
-    version: '0.1.0',
+    version: '0.2.0',
     description:
       'VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.',
     engines: {
@@ -118,7 +118,7 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
 
   const pkgJson = {
     name: slug,
-    version: '0.1.0',
+    version: '0.2.0',
     private: true,
     type: 'module',
     scripts: {
@@ -151,7 +151,7 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
     include: ['src'],
   };
 
-  const workerTs = `import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+  const workerTs = `import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -161,7 +161,9 @@ import {
   classifyFileChange,
   classifyFlutterLog,
   formatAgentFixPrompt,
+  parseDevicesJson,
   parseMachineLine,
+  type FlutterDeviceOption,
   type FlutterLogEntry,
   type FlutterSessionState,
 } from './flutterMachine';
@@ -183,6 +185,7 @@ interface OrcaWorkerContext {
   };
   panels: {
     handle: (action: string, handler: (payload?: Record<string, unknown>) => Promise<unknown> | unknown) => void;
+    post?: (event: string, payload?: unknown) => void;
   };
 }
 
@@ -194,7 +197,7 @@ let rpcSeq = 1;
 const session: FlutterSessionState = {
   status: 'idle',
   appId: null,
-  deviceId: 'ios-sim',
+  deviceId: 'auto',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -207,6 +210,19 @@ const session: FlutterSessionState = {
 };
 
 let logs: FlutterLogEntry[] = [];
+let devices: FlutterDeviceOption[] = [];
+
+function toJsonSafe<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function broadcastState(orca: OrcaWorkerContext) {
+  try {
+    orca.panels.post?.('flutter.state', toJsonSafe({ session, logs, devices }));
+  } catch {
+    // ignore
+  }
+}
 
 function sendRpc(payload: Record<string, unknown>) {
   if (!activeProcess || activeProcess.killed) return false;
@@ -229,6 +245,18 @@ async function resolveWorkspacePath(orca: OrcaWorkerContext) {
     }
   }
   return { root, branch, terminalId };
+}
+
+function listFlutterDevices(cwd: string): Promise<FlutterDeviceOption[]> {
+  return new Promise((resolve) => {
+    execFile('flutter', ['devices', '--machine'], { cwd, timeout: 8000 }, (err, stdout) => {
+      if (err || !stdout) {
+        resolve([]);
+        return;
+      }
+      resolve(parseDevicesJson(stdout));
+    });
+  });
 }
 
 ${
@@ -264,12 +292,14 @@ ${
 export default function activate(orca: OrcaWorkerContext) {
   orca.panels.handle('flutter.getState', async () => {
     try {
-      const { branch } = await resolveWorkspacePath(orca);
+      const { root, branch } = await resolveWorkspacePath(orca);
       session.worktreeBranch = branch;
+      const detected = await listFlutterDevices(root);
+      if (detected.length > 0) devices = detected;
     } catch {
       // ignore
     }
-    return { session, logs };
+    return toJsonSafe({ session, logs, devices });
   });
 
   orca.panels.handle('flutter.run', async (payload) => {
@@ -279,10 +309,12 @@ export default function activate(orca: OrcaWorkerContext) {
     }
     const { root, branch } = await resolveWorkspacePath(orca);
     session.worktreeBranch = branch;
-    session.deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId : session.deviceId;
+    session.deviceId = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
     session.status = 'starting';
+    session.appId = null;
 
-    const proc = spawn('flutter', ['run', '--machine', '-d', session.deviceId], {
+    const runArgs = session.deviceId === 'auto' ? ['run', '--machine'] : ['run', '--machine', '-d', session.deviceId];
+    const proc = spawn('flutter', runArgs, {
       cwd: root,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -291,10 +323,20 @@ ${config.enableAutoReload ? '    startAutoReloadWatch(root);' : ''}
 
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
+      let changed = false;
       for (const evt of parseMachineLine(line)) {
-        if (evt.event === 'app.start' && evt.params?.appId) session.appId = String(evt.params.appId);
-        if (evt.event === 'app.debugPort' && evt.params?.wsUri) session.wsUri = String(evt.params.wsUri);
-        if (evt.event === 'app.started') session.status = 'running';
+        if (evt.event === 'app.start' && evt.params?.appId) {
+          session.appId = String(evt.params.appId);
+          changed = true;
+        }
+        if (evt.event === 'app.debugPort' && evt.params?.wsUri) {
+          session.wsUri = String(evt.params.wsUri);
+          changed = true;
+        }
+        if (evt.event === 'app.started') {
+          session.status = 'running';
+          changed = true;
+        }
         if (evt.event === 'app.log' && typeof evt.params?.log === 'string') {
           logs = [
             classifyFlutterLog(
@@ -304,15 +346,46 @@ ${config.enableAutoReload ? '    startAutoReloadWatch(root);' : ''}
             ),
             ...logs,
           ].slice(0, 120);
+          changed = true;
         }
         if (evt.event === 'app.stop') {
           session.status = 'idle';
           session.appId = null;
+          changed = true;
         }
       }
+      if (changed) broadcastState(orca);
     });
 
-    return { ok: true, branch: session.worktreeBranch, session, logs };
+    const errRl = readline.createInterface({ input: proc.stderr });
+    errRl.on('line', (line) => {
+      if (!line.trim()) return;
+      logs = [
+        classifyFlutterLog(line, new Date().toLocaleTimeString('en-US', { hour12: false }), \`err-\${Date.now()}\`),
+        ...logs,
+      ].slice(0, 120);
+      broadcastState(orca);
+    });
+
+    proc.on('error', (err) => {
+      session.status = 'error';
+      session.appId = null;
+      activeProcess = null;
+      logs = [
+        classifyFlutterLog(\`Error: \${err.message}\`, new Date().toLocaleTimeString('en-US', { hour12: false }), \`err-\${Date.now()}\`),
+        ...logs,
+      ].slice(0, 120);
+      broadcastState(orca);
+    });
+
+    proc.on('exit', () => {
+      if (session.status !== 'error') session.status = 'idle';
+      session.appId = null;
+      activeProcess = null;
+      broadcastState(orca);
+    });
+
+    return toJsonSafe({ ok: true, branch: session.worktreeBranch, session, logs, devices });
   });
 
   orca.panels.handle('flutter.stop', () => {
@@ -321,17 +394,17 @@ ${config.enableAutoReload ? '    startAutoReloadWatch(root);' : ''}
     activeProcess = null;
     session.status = 'idle';
     session.appId = null;
-    return { ok: true, session, logs };
+    return toJsonSafe({ ok: true, session, logs, devices });
   });
 
   orca.panels.handle('flutter.reload', (payload) => {
-    if (!session.appId) return { ok: false, session, logs };
+    if (!session.appId) return toJsonSafe({ ok: false, session, logs, devices });
     const fullRestart = Boolean(payload?.fullRestart);
-    return { ok: sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar')), session, logs };
+    return toJsonSafe({ ok: sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar')), session, logs, devices });
   });
 
   orca.panels.handle('flutter.toggleExtension', (payload) => {
-    if (!session.appId) return { ok: false, session, logs };
+    if (!session.appId) return toJsonSafe({ ok: false, session, logs, devices });
     const ext = String(payload?.extension || '');
     const params = (payload?.params as Record<string, unknown>) || {};
     const ok = sendRpc(buildServiceExtensionCommand(rpcSeq++, session.appId, ext, params));
@@ -339,25 +412,25 @@ ${config.enableAutoReload ? '    startAutoReloadWatch(root);' : ''}
     if (ext === 'ext.flutter.inspector.show') session.inspectMode = Boolean(params.enabled);
     if (ext === 'ext.flutter.timeDilation') session.slowAnimations = Number(params.timeDilation) > 1;
     if (ext === 'ext.flutter.brightnessOverride') session.darkModeOverride = params.value === 'Brightness.dark';
-    return { ok, session, logs };
+    return toJsonSafe({ ok, session, logs, devices });
   });
 ${
   config.enableWidgetInspectPrompt
     ? `
   orca.panels.handle('flutter.askAgent', async (payload) => {
     const entry = payload?.entry as FlutterLogEntry | undefined;
-    if (!entry) return { ok: false, mode: 'none' };
+    if (!entry) return toJsonSafe({ ok: false, mode: 'none' });
     const { terminalId } = await resolveWorkspacePath(orca);
     const prompt = formatAgentFixPrompt(entry);
     if (terminalId) {
       await orca.host.call('terminal.sendText', { terminalId, text: prompt, enter: false });
-      return { ok: true, mode: 'terminal', prompt };
+      return toJsonSafe({ ok: true, mode: 'terminal', prompt });
     }
     await orca.host.call('notifications.show', {
       title: '${displayName}',
       body: '未检测到终端会话，已生成修复上下文供复制到原生对话。',
     });
-    return { ok: true, mode: 'clipboard', prompt };
+    return toJsonSafe({ ok: true, mode: 'clipboard', prompt });
   });`
     : ''
 }
@@ -382,12 +455,19 @@ ${
   Text,
   type PanelContext,
 } from 'orca';
-import type { FlutterLogEntry, FlutterSessionState } from './flutterMachine';
+import type { FlutterDeviceOption, FlutterLogEntry, FlutterSessionState } from './flutterMachine';
+
+const FALLBACK_DEVICES: FlutterDeviceOption[] = [
+  { id: 'auto', label: 'Auto (Booted Simulator)' },
+  { id: 'ios', label: 'iOS Simulator' },
+  { id: 'macos', label: 'macOS Desktop' },
+  { id: 'chrome', label: 'Chrome (Web)' },
+];
 
 const sessionAtom = atom<FlutterSessionState>('${slug}.session', {
   status: 'idle',
   appId: null,
-  deviceId: 'ios-sim',
+  deviceId: 'auto',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -400,17 +480,26 @@ const sessionAtom = atom<FlutterSessionState>('${slug}.session', {
 });
 
 const logsAtom = atom<FlutterLogEntry[]>('${slug}.logs', []);
+const devicesAtom = atom<FlutterDeviceOption[]>('${slug}.devices', []);
 const activeTabAtom = atom<string>('${slug}.tab', 'toolbar');
 const noticeAtom = atom<string>('${slug}.notice', '');
 
-async function callWorker(action: string, params: Record<string, unknown> = {}) {
-  const res = (await plugin.request(action, params, { timeoutMs: 15000 })) as {
-    session?: FlutterSessionState;
-    logs?: FlutterLogEntry[];
-    mode?: string;
-  };
+interface WorkerPayload {
+  session?: FlutterSessionState;
+  logs?: FlutterLogEntry[];
+  devices?: FlutterDeviceOption[];
+  mode?: string;
+}
+
+function applyWorkerPayload(res?: WorkerPayload | null) {
   if (res?.session) set(sessionAtom, res.session);
   if (Array.isArray(res?.logs)) set(logsAtom, res.logs);
+  if (Array.isArray(res?.devices) && res.devices.length > 0) set(devicesAtom, res.devices);
+}
+
+async function callWorker(action: string, params: Record<string, unknown> = {}) {
+  const res = (await plugin.request(action, params, { timeoutMs: 15000 })) as WorkerPayload;
+  applyWorkerPayload(res);
   return res;
 }
 
@@ -419,6 +508,9 @@ export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(
     on('workspace.changed', () => {
       void callWorker('flutter.getState');
+    }),
+    plugin.on('flutter.state', (payload) => {
+      applyWorkerPayload(payload as WorkerPayload);
     })
   );
 }
@@ -426,10 +518,17 @@ export function setup(ctx: PanelContext) {
 export default function ${displayName.replace(/[^A-Za-z0-9]/g, '') || 'OrcaFlutter'}Panel() {
   const state = read(sessionAtom);
   const logs = read(logsAtom);
+  const detectedDevices = read(devicesAtom);
   const tab = read(activeTabAtom);
   const notice = read(noticeAtom);
   const isRunning = state.status === 'running' || state.status === 'reloading';
   const issues = logs.filter((item) => item.severity === 'error' || item.severity === 'warning');
+  const deviceOptions = [
+    { label: 'Auto (Booted Simulator)', value: 'auto' },
+    ...(detectedDevices.length > 0
+      ? detectedDevices.map((d) => ({ label: d.label, value: d.id }))
+      : FALLBACK_DEVICES.filter((d) => d.id !== 'auto').map((d) => ({ label: d.label, value: d.id }))),
+  ];
 
   const togglesCard = (
     <Card>
@@ -559,7 +658,7 @@ ${
 
   return (
     <Stack gap="md">
-      <Card title={\`${displayName} · \${state.worktreeBranch}\`} description="Flutter Debug Companion">
+      <Card title={\`${displayName} · \${state.worktreeBranch}\`} description="v0.2.0 · Flutter Debug Companion">
         <Stack gap="sm">
           <Row justify="between" align="center">
             <Text weight="medium">Session</Text>
@@ -571,11 +670,7 @@ ${
               label="Target Device"
               labelHidden
               value={state.deviceId}
-              options={[
-                { label: 'iOS Simulator', value: 'ios-sim' },
-                { label: 'Android Emulator', value: 'android-emu' },
-                { label: 'macOS Desktop', value: 'macos' },
-              ]}
+              options={deviceOptions}
               onChange={(deviceId: string) => set(sessionAtom, { ...state, deviceId })}
             />
             {!isRunning ? (
@@ -673,18 +768,41 @@ export function buildServiceExtensionCommand(requestId: number, appId: string, e
   return { id: requestId, method: 'app.callServiceExtension', params: { appId, methodName: extensionMethod, params } };
 }
 
+export interface FlutterDeviceOption {
+  id: string;
+  label: string;
+}
+
+export function parseDevicesJson(rawOutput: string): FlutterDeviceOption[] {
+  try {
+    const parsed = JSON.parse(rawOutput);
+    if (!Array.isArray(parsed)) return [];
+    const options: FlutterDeviceOption[] = [];
+    for (const item of parsed) {
+      if (item && typeof item.id === 'string' && typeof item.name === 'string') {
+        const platform = typeof item.targetPlatform === 'string' ? \` (\${item.targetPlatform})\` : '';
+        options.push({ id: item.id, label: \`\${item.name}\${platform}\` });
+      }
+    }
+    return options;
+  } catch {
+    return [];
+  }
+}
+
 export function classifyFlutterLog(rawMessage: string, timestamp: string, id: string): FlutterLogEntry {
   const fileMatch = rawMessage.match(/(lib\\/[^\\s:]+\\.dart:\\d+(?::\\d+)?)/);
+  const fileRefProp = fileMatch?.[1] ? { fileRef: fileMatch[1] } : {};
   if (/RenderFlex overflowed by ([\\d.]+) pixels/i.test(rawMessage)) {
-    return { id, timestamp, severity: 'warning', category: 'Layout Overflow', message: rawMessage.trim(), fileRef: fileMatch?.[1] };
+    return { id, timestamp, severity: 'warning', category: 'Layout Overflow', message: rawMessage.trim(), ...fileRefProp };
   }
   if (/EXCEPTION CAUGHT BY|Error:|Unhandled Exception/i.test(rawMessage)) {
-    return { id, timestamp, severity: 'error', category: 'Runtime Exception', message: rawMessage.trim(), fileRef: fileMatch?.[1] };
+    return { id, timestamp, severity: 'error', category: 'Runtime Exception', message: rawMessage.trim(), ...fileRefProp };
   }
   if (/Reloaded \\d+ of \\d+ libraries|Restarted application/i.test(rawMessage)) {
     return { id, timestamp, severity: 'reload', category: 'Hot Sync', message: rawMessage.trim() };
   }
-  return { id, timestamp, severity: 'info', category: 'Flutter', message: rawMessage.trim(), fileRef: fileMatch?.[1] };
+  return { id, timestamp, severity: 'info', category: 'Flutter', message: rawMessage.trim(), ...fileRefProp };
 }
 
 export function formatAgentFixPrompt(entry: FlutterLogEntry): string {

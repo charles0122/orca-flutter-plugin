@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -8,7 +8,9 @@ import {
   classifyFileChange,
   classifyFlutterLog,
   formatAgentFixPrompt,
+  parseDevicesJson,
   parseMachineLine,
+  type FlutterDeviceOption,
   type FlutterLogEntry,
   type FlutterSessionState,
 } from './flutterMachine';
@@ -34,9 +36,7 @@ interface OrcaWorkerContext {
   };
   panels: {
     handle: (action: string, handler: (payload?: Record<string, unknown>) => Promise<unknown> | unknown) => void;
-  };
-  storage?: {
-    set?: (key: string, value: unknown) => Promise<void>;
+    post?: (event: string, payload?: unknown) => void;
   };
 }
 
@@ -48,7 +48,7 @@ let rpcSeq = 1;
 const session: FlutterSessionState = {
   status: 'idle',
   appId: null,
-  deviceId: 'ios-sim',
+  deviceId: 'auto',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -61,6 +61,19 @@ const session: FlutterSessionState = {
 };
 
 let logs: FlutterLogEntry[] = [];
+let devices: FlutterDeviceOption[] = [];
+
+function toJsonSafe<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function broadcastState(orca: OrcaWorkerContext) {
+  try {
+    orca.panels.post?.('flutter.state', toJsonSafe({ session, logs, devices }));
+  } catch {
+    // Ignore when no panel listener is attached yet
+  }
+}
 
 function pushLog(entry: FlutterLogEntry) {
   logs = [entry, ...logs].slice(0, 120);
@@ -95,6 +108,18 @@ async function resolveWorkspacePath(
   return { root, branch, terminalId };
 }
 
+function listFlutterDevices(cwd: string): Promise<FlutterDeviceOption[]> {
+  return new Promise((resolve) => {
+    execFile('flutter', ['devices', '--machine'], { cwd, timeout: 8000 }, (err, stdout) => {
+      if (err || !stdout) {
+        resolve([]);
+        return;
+      }
+      resolve(parseDevicesJson(stdout));
+    });
+  });
+}
+
 function startWatch(worktreeRoot: string) {
   fsWatcher?.close();
   const libDir = path.join(worktreeRoot, 'lib');
@@ -126,15 +151,14 @@ function startWatch(worktreeRoot: string) {
 export default function activate(orca: OrcaWorkerContext) {
   orca.panels.handle('flutter.getState', async () => {
     try {
-      const { branch } = await resolveWorkspacePath(orca);
+      const { root, branch } = await resolveWorkspacePath(orca);
       session.worktreeBranch = branch;
+      const detected = await listFlutterDevices(root);
+      if (detected.length > 0) devices = detected;
     } catch {
       // Ignore context lookup errors when no workspace is focused
     }
-    return {
-      session,
-      logs,
-    };
+    return toJsonSafe({ session, logs, devices });
   });
 
   orca.panels.handle('flutter.run', async (payload) => {
@@ -144,13 +168,14 @@ export default function activate(orca: OrcaWorkerContext) {
     }
 
     const { root, branch } = await resolveWorkspacePath(orca);
-    const deviceId = typeof payload?.deviceId === 'string' ? payload.deviceId : session.deviceId;
+    const deviceId = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
     session.deviceId = deviceId;
     session.worktreeBranch = branch;
     session.status = 'starting';
     session.appId = null;
 
-    const proc = spawn('flutter', ['run', '--machine', '-d', deviceId], {
+    const runArgs = deviceId === 'auto' ? ['run', '--machine'] : ['run', '--machine', '-d', deviceId];
+    const proc = spawn('flutter', runArgs, {
       cwd: root,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -160,13 +185,17 @@ export default function activate(orca: OrcaWorkerContext) {
     const rl = readline.createInterface({ input: proc.stdout });
     rl.on('line', (line) => {
       const events = parseMachineLine(line);
+      let changed = false;
       for (const evt of events) {
         if (evt.event === 'app.start' && evt.params?.appId) {
           session.appId = String(evt.params.appId);
+          changed = true;
         } else if (evt.event === 'app.debugPort' && evt.params?.wsUri) {
           session.wsUri = String(evt.params.wsUri);
+          changed = true;
         } else if (evt.event === 'app.started') {
           session.status = 'running';
+          changed = true;
         } else if (evt.event === 'app.log' && typeof evt.params?.log === 'string') {
           pushLog(
             classifyFlutterLog(
@@ -175,11 +204,14 @@ export default function activate(orca: OrcaWorkerContext) {
               `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
             )
           );
+          changed = true;
         } else if (evt.event === 'app.stop') {
           session.status = 'idle';
           session.appId = null;
+          changed = true;
         }
       }
+      if (changed) broadcastState(orca);
     });
 
     const errRl = readline.createInterface({ input: proc.stderr });
@@ -192,6 +224,7 @@ export default function activate(orca: OrcaWorkerContext) {
           `err-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
         )
       );
+      broadcastState(orca);
     });
 
     proc.on('error', (err) => {
@@ -205,6 +238,7 @@ export default function activate(orca: OrcaWorkerContext) {
           `spawn-${Date.now()}`
         )
       );
+      broadcastState(orca);
     });
 
     proc.on('exit', () => {
@@ -213,9 +247,10 @@ export default function activate(orca: OrcaWorkerContext) {
       }
       session.appId = null;
       activeProcess = null;
+      broadcastState(orca);
     });
 
-    return { ok: true, branch, deviceId, session, logs };
+    return toJsonSafe({ ok: true, branch, deviceId, session, logs, devices });
   });
 
   orca.panels.handle('flutter.stop', () => {
@@ -227,20 +262,20 @@ export default function activate(orca: OrcaWorkerContext) {
     }
     session.status = 'idle';
     session.appId = null;
-    return { ok: true, session, logs };
+    return toJsonSafe({ ok: true, session, logs, devices });
   });
 
   orca.panels.handle('flutter.reload', (payload) => {
-    if (!session.appId) return { ok: false, reason: 'No active Flutter session', session, logs };
+    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices });
     const fullRestart = Boolean(payload?.fullRestart);
     const t0 = Date.now();
     const sent = sendRpc(buildRestartCommand(rpcSeq++, session.appId, fullRestart, 'toolbar'));
     session.lastReloadMs = Date.now() - t0;
-    return { ok: sent, fullRestart, session, logs };
+    return toJsonSafe({ ok: sent, fullRestart, session, logs, devices });
   });
 
   orca.panels.handle('flutter.toggleExtension', (payload) => {
-    if (!session.appId) return { ok: false, reason: 'No active Flutter session', session, logs };
+    if (!session.appId) return toJsonSafe({ ok: false, reason: 'No active Flutter session', session, logs, devices });
     const ext = String(payload?.extension || '');
     const params = (payload?.params as Record<string, unknown>) || {};
     const sent = sendRpc(buildServiceExtensionCommand(rpcSeq++, session.appId, ext, params));
@@ -250,22 +285,22 @@ export default function activate(orca: OrcaWorkerContext) {
     if (ext === 'ext.flutter.timeDilation') session.slowAnimations = Number(params.timeDilation) > 1;
     if (ext === 'ext.flutter.brightnessOverride') session.darkModeOverride = params.value === 'Brightness.dark';
 
-    return { ok: sent, session, logs };
+    return toJsonSafe({ ok: sent, session, logs, devices });
   });
 
   orca.panels.handle('flutter.askAgent', async (payload) => {
     const entry = payload?.entry as FlutterLogEntry | undefined;
-    if (!entry) return { ok: false, mode: 'none' };
+    if (!entry) return toJsonSafe({ ok: false, mode: 'none' });
     const { terminalId } = await resolveWorkspacePath(orca);
     const prompt = formatAgentFixPrompt(entry);
     if (terminalId) {
       await orca.host.call('terminal.sendText', { terminalId, text: prompt, enter: false });
-      return { ok: true, mode: 'terminal', prompt };
+      return toJsonSafe({ ok: true, mode: 'terminal', prompt });
     }
     await orca.host.call('notifications.show', {
       title: 'OrcaFlutter',
       body: '未检测到终端会话，已生成修复上下文供复制到原生对话。',
     });
-    return { ok: true, mode: 'clipboard', prompt };
+    return toJsonSafe({ ok: true, mode: 'clipboard', prompt });
   });
 }

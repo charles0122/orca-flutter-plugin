@@ -5,6 +5,7 @@ import {
   classifyFileChange,
   classifyFlutterLog,
   formatAgentFixPrompt,
+  parseDevicesJson,
   parseMachineLine,
 } from './flutterMachine';
 
@@ -30,7 +31,10 @@ test('buildRestartCommand builds flutter --machine app.restart payload', () => {
   assert.equal(cmd.params?.appId, 'app-42');
 });
 
-test('classifyFlutterLog and formatAgentFixPrompt capture overflow location', () => {
+test('classifyFlutterLog never emits undefined keys and formatAgentFixPrompt captures location', () => {
+  const plain = classifyFlutterLog('No devices found', '14:22:00', 'log-0');
+  assert.equal('fileRef' in plain, false);
+
   const log = classifyFlutterLog(
     'A RenderFlex overflowed by 24 pixels on the right at lib/widgets/cart_bar.dart:88:12',
     '14:22:01',
@@ -40,4 +44,14 @@ test('classifyFlutterLog and formatAgentFixPrompt capture overflow location', ()
   assert.equal(log.fileRef, 'lib/widgets/cart_bar.dart:88:12');
   const prompt = formatAgentFixPrompt(log);
   assert.match(prompt, /lib\/widgets\/cart_bar\.dart:88:12/);
+});
+
+test('parseDevicesJson parses flutter devices --machine JSON safely', () => {
+  const devices = parseDevicesJson(
+    '[{"id":"00008130-ABCD","name":"iPhone 17 Pro","targetPlatform":"ios"},{"id":"macos","name":"macOS","targetPlatform":"darwin"}]'
+  );
+  assert.equal(devices.length, 2);
+  assert.equal(devices[0].id, '00008130-ABCD');
+  assert.match(devices[0].label, /iPhone 17 Pro/);
+  assert.deepEqual(parseDevicesJson('not-json'), []);
 });

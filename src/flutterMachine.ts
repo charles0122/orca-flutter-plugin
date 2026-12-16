@@ -165,6 +165,31 @@ export function buildServiceExtensionCommand(
   };
 }
 
+export interface FlutterDeviceOption {
+  id: string;
+  label: string;
+}
+
+/**
+ * Parses `flutter devices --machine` JSON output into Select options.
+ */
+export function parseDevicesJson(rawOutput: string): FlutterDeviceOption[] {
+  try {
+    const parsed = JSON.parse(rawOutput);
+    if (!Array.isArray(parsed)) return [];
+    const options: FlutterDeviceOption[] = [];
+    for (const item of parsed) {
+      if (item && typeof item.id === 'string' && typeof item.name === 'string') {
+        const platform = typeof item.targetPlatform === 'string' ? ` (${item.targetPlatform})` : '';
+        options.push({ id: item.id, label: `${item.name}${platform}` });
+      }
+    }
+    return options;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Detects Flutter runtime errors, RenderFlex overflows, or compilation issues
  * from `app.log` messages and classifies their severity.
@@ -176,6 +201,7 @@ export function classifyFlutterLog(
 ): FlutterLogEntry {
   const overflowMatch = rawMessage.match(/RenderFlex overflowed by ([\d.]+) pixels/i);
   const fileMatch = rawMessage.match(/(lib\/[^\s:]+\.dart:\d+(?::\d+)?)/);
+  const fileRefProp = fileMatch?.[1] ? { fileRef: fileMatch[1] } : {};
 
   if (overflowMatch) {
     return {
@@ -184,7 +210,7 @@ export function classifyFlutterLog(
       severity: 'warning',
       category: 'Layout Overflow',
       message: rawMessage.trim(),
-      fileRef: fileMatch?.[1],
+      ...fileRefProp,
     };
   }
 
@@ -199,7 +225,7 @@ export function classifyFlutterLog(
       severity: 'error',
       category: 'Runtime Exception',
       message: rawMessage.trim(),
-      fileRef: fileMatch?.[1],
+      ...fileRefProp,
     };
   }
 
@@ -219,7 +245,7 @@ export function classifyFlutterLog(
     severity: 'info',
     category: 'Flutter',
     message: rawMessage.trim(),
-    fileRef: fileMatch?.[1],
+    ...fileRefProp,
   };
 }
 

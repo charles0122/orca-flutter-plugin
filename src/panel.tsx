@@ -16,12 +16,19 @@ import {
   Text,
   type PanelContext,
 } from 'orca';
-import type { FlutterLogEntry, FlutterSessionState } from './flutterMachine';
+import type { FlutterDeviceOption, FlutterLogEntry, FlutterSessionState } from './flutterMachine';
+
+const FALLBACK_DEVICES: FlutterDeviceOption[] = [
+  { id: 'auto', label: 'Auto (Booted Simulator)' },
+  { id: 'ios', label: 'iOS Simulator' },
+  { id: 'macos', label: 'macOS Desktop' },
+  { id: 'chrome', label: 'Chrome (Web)' },
+];
 
 const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
   status: 'idle',
   appId: null,
-  deviceId: 'ios-sim',
+  deviceId: 'auto',
   wsUri: null,
   worktreeBranch: 'main',
   debugPaint: false,
@@ -34,17 +41,26 @@ const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
 });
 
 const logsAtom = atom<FlutterLogEntry[]>('flutter-orca.logs', []);
+const devicesAtom = atom<FlutterDeviceOption[]>('flutter-orca.devices', []);
 const activeTabAtom = atom<string>('flutter-orca.tab', 'toolbar');
 const noticeAtom = atom<string>('flutter-orca.notice', '');
 
-async function callWorker(action: string, params: Record<string, unknown> = {}) {
-  const res = (await plugin.request(action, params, { timeoutMs: 15000 })) as {
-    session?: FlutterSessionState;
-    logs?: FlutterLogEntry[];
-    mode?: string;
-  };
+interface WorkerPayload {
+  session?: FlutterSessionState;
+  logs?: FlutterLogEntry[];
+  devices?: FlutterDeviceOption[];
+  mode?: string;
+}
+
+function applyWorkerPayload(res?: WorkerPayload | null) {
   if (res?.session) set(sessionAtom, res.session);
   if (Array.isArray(res?.logs)) set(logsAtom, res.logs);
+  if (Array.isArray(res?.devices) && res.devices.length > 0) set(devicesAtom, res.devices);
+}
+
+async function callWorker(action: string, params: Record<string, unknown> = {}) {
+  const res = (await plugin.request(action, params, { timeoutMs: 15000 })) as WorkerPayload;
+  applyWorkerPayload(res);
   return res;
 }
 
@@ -53,6 +69,9 @@ export function setup(ctx: PanelContext) {
   ctx.subscriptions.push(
     on('workspace.changed', () => {
       void callWorker('flutter.getState');
+    }),
+    plugin.on('flutter.state', (payload) => {
+      applyWorkerPayload(payload as WorkerPayload);
     })
   );
 }
@@ -60,10 +79,18 @@ export function setup(ctx: PanelContext) {
 export default function OrcaFlutterPanel() {
   const state = read(sessionAtom);
   const logs = read(logsAtom);
+  const detectedDevices = read(devicesAtom);
   const tab = read(activeTabAtom);
   const notice = read(noticeAtom);
   const isRunning = state.status === 'running' || state.status === 'reloading';
   const issues = logs.filter((item) => item.severity === 'error' || item.severity === 'warning');
+
+  const deviceOptions = [
+    { label: 'Auto (Booted Simulator)', value: 'auto' },
+    ...(detectedDevices.length > 0
+      ? detectedDevices.map((d) => ({ label: d.label, value: d.id }))
+      : FALLBACK_DEVICES.filter((d) => d.id !== 'auto').map((d) => ({ label: d.label, value: d.id }))),
+  ];
 
   const togglesCard = (
     <Card>
@@ -189,13 +216,22 @@ export default function OrcaFlutterPanel() {
       </Stack>
     );
 
+  const badgeTone =
+    state.status === 'running'
+      ? 'success'
+      : state.status === 'error'
+      ? 'danger'
+      : state.status === 'starting' || state.status === 'reloading'
+      ? 'warning'
+      : 'neutral';
+
   return (
     <Stack gap="md">
-      <Card title={`OrcaFlutter · ${state.worktreeBranch}`} description="Flutter Debug Companion">
+      <Card title={`OrcaFlutter · ${state.worktreeBranch}`} description="v0.2.0 · Flutter Debug Companion for Orca Simulator">
         <Stack gap="sm">
           <Row justify="between" align="center">
             <Text weight="medium">Session</Text>
-            <Badge tone={isRunning ? 'success' : 'neutral'}>{state.status}</Badge>
+            <Badge tone={badgeTone}>{state.status}</Badge>
           </Row>
 
           <Row gap="xs" align="center">
@@ -203,11 +239,7 @@ export default function OrcaFlutterPanel() {
               label="Target Device"
               labelHidden
               value={state.deviceId}
-              options={[
-                { label: 'iOS Simulator', value: 'ios-sim' },
-                { label: 'Android Emulator', value: 'android-emu' },
-                { label: 'macOS Desktop', value: 'macos' },
-              ]}
+              options={deviceOptions}
               onChange={(deviceId: string) => set(sessionAtom, { ...state, deviceId })}
             />
             {!isRunning ? (
