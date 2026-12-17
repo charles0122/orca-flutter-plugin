@@ -6,18 +6,34 @@
   "version": "0.3.1",
   "description": "VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.",
   "engines": {
-    "orca": ">=1.4.274"
+    "orca": ">=1.4.276"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
   "main": "src/worker.ts",
   "capabilities": [
     { "kind": "workspace:read" },
+    { "kind": "agent:read" },
     { "kind": "terminal:send" },
     { "kind": "storage:own" },
     { "kind": "notifications:show" }
   ],
   "contributes": {
+    "statusBarItems": [
+      {
+        "id": "flutter-session",
+        "text": "Flutter",
+        "icon": "zap",
+        "tooltip": "OrcaFlutter"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "dart",
+        "command": "dart",
+        "args": ["mcp-server", "--force-roots-fallback"]
+      }
+    ],
     "panels": [
       {
         "id": "flutter-toolbar",

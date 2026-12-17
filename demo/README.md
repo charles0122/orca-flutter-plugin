@@ -11,3 +11,6 @@ A minimal Flutter app for trying the OrcaFlutter toolbar end to end.
 
 Platform runners for iOS, macOS and web are checked in; `flutter test` runs the small widget
 test in `test/`.
+
+Run `flutter` from `PATH`. Do not run `fvm use` or `fvm flutter` in this folder: they create
+`.fvm/flutter_sdk`, and Orca then refuses to load the plugin (`symlink not allowed in plugin content`).

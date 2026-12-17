@@ -149,20 +149,12 @@ npm run plugin:test`}
         </div>
 
         <div className="p-5 space-y-2">
-          <h3 className="text-sm font-semibold text-zinc-100">03. 在对话模式启用 Dart 官方 MCP（可选增强）</h3>
+          <h3 className="text-sm font-semibold text-zinc-100">03. 安装后启用 Dart 官方 MCP</h3>
           <p className="text-xs text-zinc-400">
-            如果你使用 Dart 3.9+，推荐同时挂载官方 MCP Server，让 Agent 除了被动文件监听外，也能主动调用 get_widget_tree 和 hot_reload。
+            {config.enableDartMcp
+              ? '勾选「安装时注册 Dart MCP」后，插件清单会带上 contributes.mcpServers。安装并批准后，它出现在 Settings → MCP servers → From plugins。需要 Orca >= 1.4.276 和本机 Dart 3.9+。再为要用 hot_reload / hot_restart 的 agent 和工作区打开它。'
+              : '当前未勾选「安装时注册 Dart MCP」，导出的插件不会写入 MCP 服务。'}
           </p>
-          <pre className="p-3 bg-[#0B0B0E] text-zinc-200 border border-zinc-800 rounded-lg text-xs font-mono overflow-x-auto">
-{`{
-  "mcpServers": {
-    "dart": {
-      "command": "dart",
-      "args": ["mcp-server", "--force-roots-fallback"]
-    }
-  }
-}`}
-          </pre>
         </div>
 
         <div className="p-5 space-y-2">

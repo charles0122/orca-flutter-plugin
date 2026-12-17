@@ -5,7 +5,9 @@ import {
   buildRestartCommand,
   classifyFileChange,
   classifyFlutterLog,
+  fileRefToWorkspacePath,
   formatAgentFixPrompt,
+  nextTextScale,
   getToolbarAvailability,
   attachmentForWorkspace,
   emulatorAttachments,
@@ -40,6 +42,14 @@ test('classifyFileChange chooses hot-reload vs hot-restart vs pub-get', () => {
   assert.equal(classifyFileChange('pubspec.yaml'), 'pub-get');
   assert.equal(classifyFileChange('lib/models/user.dart', '@freezed class User {}'), 'build-runner');
   assert.equal(classifyFileChange('lib/models/user.g.dart'), 'ignore');
+  assert.equal(classifyFileChange('/repo/assets/logo.png'), 'hot-restart');
+  assert.equal(classifyFileChange('/repo/lib/l10n/app_en.arb'), 'hot-restart');
+  assert.equal(classifyFileChange('/repo/android/app/src/main/kotlin/MainActivity.kt'), 'full-restart');
+  assert.equal(classifyFileChange('/repo/android/app/build/MainActivity.kt'), 'ignore');
+  assert.equal(nextTextScale(1), 1.5);
+  assert.equal(nextTextScale(2), 1);
+  assert.equal(fileRefToWorkspacePath('demo', 'lib/main.dart:10:2'), 'demo/lib/main.dart');
+  assert.equal(fileRefToWorkspacePath('.', 'lib/main.dart:10'), 'lib/main.dart');
 });
 
 test('buildRestartCommand builds flutter --machine app.restart payload', () => {
@@ -198,6 +208,35 @@ test('nested Flutter pubspec & flavor entrypoint helpers behave cleanly', () => 
   assert.equal(runFromPreset.mode, 'profile');
   assert.equal(runFromPreset.flavor, 'dev');
   assert.equal(runFromPreset.targetFile, 'lib/main_dev.dart');
+
+  const withCwd = parseLaunchConfigurations({
+    configurations: [
+      {
+        name: 'foldable_adapt_demo',
+        request: 'launch',
+        type: 'dart',
+        cwd: 'examples/foldable_adapt_demo',
+      },
+    ],
+  });
+  assert.equal(withCwd[0]?.projectDir, 'examples/foldable_adapt_demo');
+  const runExample = buildFlutterRunRequest({
+    presets: withCwd,
+    config: { preset: 'foldable_adapt_demo', mode: 'debug', flavor: '', dartDefines: '', extraArgs: '' },
+    session: { deviceId: 'auto', targetId: '.::lib/main.dart' },
+    targets: [
+      { id: '.::lib/main.dart', projectDir: '.', targetFile: 'lib/main.dart', label: 'main.dart' },
+      {
+        id: 'examples/foldable_adapt_demo::lib/main.dart',
+        projectDir: 'examples/foldable_adapt_demo',
+        targetFile: 'lib/main.dart',
+        label: 'examples/foldable_adapt_demo/main.dart',
+      },
+    ],
+  });
+  assert.equal(runExample.projectDir, 'examples/foldable_adapt_demo');
+  assert.equal(runExample.targetFile, 'lib/main.dart');
+  assert.equal(runExample.targetId, 'examples/foldable_adapt_demo::lib/main.dart');
 });
 
 test('getToolbarAvailability keeps VS Code debug toolbar actions in lockstep with status', () => {

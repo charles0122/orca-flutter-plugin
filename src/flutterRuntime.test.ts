@@ -10,6 +10,8 @@ import {
   formatFlutterSdkLabel,
   parseFvmApiProjectInfo,
   parseFvmApiProjectJson,
+  describeSdkMismatch,
+  readSdkVersionBesideFlutterBin,
   resolveFlutterRuntime,
 } from './flutterRuntime';
 
@@ -30,6 +32,23 @@ test('parseFvmApiProjectJson reads pinnedVersion from fvm api project', () => {
   assert.equal(parseFvmApiProjectJson(JSON.stringify({ project: { hasConfig: false } })), null);
   const info = parseFvmApiProjectInfo(json);
   assert.equal(formatFlutterSdkLabel(info), '3.35.7 · Dart 3.10.0');
+});
+
+test('describeSdkMismatch warns only when a pin is run with a different SDK', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-flutter-sdk-'));
+  writeFile(path.join(root, 'bin', 'flutter'), '#!/bin/sh\n');
+  writeFile(path.join(root, 'version'), '3.32.0\n');
+  const flutterBin = path.join(root, 'bin', 'flutter');
+  assert.equal(readSdkVersionBesideFlutterBin(flutterBin), '3.32.0');
+  assert.equal(
+    describeSdkMismatch('3.35.7', { bin: flutterBin, argsPrefix: [], env: {}, source: 'path' }),
+    'Pinned Flutter 3.35.7, running 3.32.0'
+  );
+  assert.equal(
+    describeSdkMismatch('3.35.7', { bin: flutterBin, argsPrefix: [], env: {}, source: 'fvm:cache' }),
+    ''
+  );
+  assert.equal(describeSdkMismatch(null, { bin: flutterBin, argsPrefix: [], env: {}, source: 'path' }), '');
 });
 
 test('findFvmProjectRoot walks up from nested package directory', () => {

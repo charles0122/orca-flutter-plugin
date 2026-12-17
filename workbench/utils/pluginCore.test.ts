@@ -57,11 +57,26 @@ test('generateOrcaPluginFiles and buildZipBytes create valid archive with PK sig
   const parsedManifest = JSON.parse(manifestFile.content) as {
     id: string;
     version: string;
+    engines: { orca: string };
     capabilities: Array<{ kind: string }>;
+    contributes: {
+      mcpServers: Array<{ name: string; command: string; args: string[] }>;
+    };
   };
   assert.equal(parsedManifest.id, 'hot-fin');
   assert.equal(parsedManifest.version, '0.3.1');
+  assert.equal(parsedManifest.engines.orca, '>=1.4.276');
+  assert.deepEqual(parsedManifest.contributes.mcpServers, [
+    {
+      name: 'dart',
+      command: 'dart',
+      args: ['mcp-server', '--force-roots-fallback'],
+    },
+  ]);
   assert.deepEqual(parsedManifest.capabilities[0], { kind: 'workspace:read' });
+  const readmeFile = files.find((f) => f.path === 'README.md');
+  assert.ok(readmeFile);
+  assert.match(readmeFile.content, /From plugins/);
 
   const panelFile = files.find((f) => f.path === 'src/panel.tsx');
   assert.ok(panelFile);

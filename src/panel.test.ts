@@ -27,6 +27,8 @@ function makeSession(overrides: Partial<FlutterSessionState> = {}): FlutterSessi
     textScale: 1.0,
     lastReloadMs: null,
     flutterSdkVersion: '',
+    sdkMismatch: '',
+    needsFullRestart: false,
     ...overrides,
   };
 }
@@ -155,6 +157,9 @@ test('idle toolbar: only Run is pressable, the rest are disabled', async () => {
     'Widget Inspector',
     'Slow Animations (5x)',
     'Dark Brightness Override',
+    'Performance Overlay',
+    'Text Scale',
+    'Open DevTools',
   ]) {
     assert.equal(t.find({ type: 'IconButton', label })?.disabled, true, `${label} should be disabled while idle`);
   }
@@ -173,9 +178,12 @@ test('running toolbar: Stop, Hot Restart, Hot Reload and all extensions are enab
     'Widget Inspector',
     'Slow Animations (5x)',
     'Dark Brightness Override',
+    'Performance Overlay',
+    'Text Scale',
   ]) {
     assert.equal(t.find({ type: 'IconButton', label })?.disabled, false, `${label} should be enabled while running`);
   }
+  assert.equal(t.find({ type: 'IconButton', label: 'Open DevTools' })?.disabled, true);
   await t.unmount();
 });
 

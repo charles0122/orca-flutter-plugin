@@ -11,7 +11,7 @@
     "lint": "tsc --noEmit",
     "plugin:types": "orca plugin types",
     "plugin:typecheck": "tsc -p tsconfig.plugin.json",
-    "plugin:dev": "orca plugin dev watch .",
+    "plugin:dev": "rm -f demo/.fvm/flutter_sdk && find demo/.fvm/versions -type l -delete 2>/dev/null || true; orca plugin dev watch .",
     "plugin:check": "orca plugin check .",
     "plugin:test": "orca plugin test .",
     "plugin:build": "esbuild src/panel.tsx --bundle --format=esm --jsx=automatic --jsx-import-source=orca --external:orca --external:'orca/*' --outfile=dist/panel.js && esbuild src/worker.ts --bundle --platform=node --format=esm --external:orca --external:'orca/*' --outfile=dist/worker.js"

@@ -94,7 +94,7 @@ export const PluginFilesView: React.FC<PluginFilesViewProps> = ({
               />
             </label>
             <label className="flex items-center justify-between text-xs text-zinc-300 cursor-pointer">
-              <span>内置 Dart MCP (DTD) 配置引导</span>
+              <span>安装时注册 Dart MCP</span>
               <input
                 type="checkbox"
                 checked={config.enableDartMcp}

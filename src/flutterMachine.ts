@@ -3,7 +3,22 @@ export type ReloadAction =
   | 'hot-restart'
   | 'pub-get'
   | 'build-runner'
+  | 'full-restart'
   | 'ignore';
+
+/** Directories a running debug session watches, relative to the Flutter project. */
+export const FLUTTER_WATCH_DIRS = [
+  'lib',
+  'assets',
+  'l10n',
+  'android/app/src',
+  'ios/Runner',
+  'macos/Runner',
+  'linux/runner',
+  'windows/runner',
+] as const;
+
+const TEXT_SCALES = [1, 1.5, 2] as const;
 
 export type LogSeverity = 'info' | 'reload' | 'warning' | 'error';
 
@@ -71,6 +86,10 @@ export interface FlutterSessionState {
   lastReloadMs: number | null;
   /** FVM-pinned Flutter version for the current run entry; empty when not using FVM. */
   flutterSdkVersion: string;
+  /** Set when the Flutter binary used to run is not the project's FVM pin. */
+  sdkMismatch: string;
+  /** A native file changed; hot reload will not show it until the next Run. */
+  needsFullRestart: boolean;
 }
 
 export interface MachineEvent {
@@ -264,12 +283,26 @@ export function attachmentForWorkspace(sessions: EmulatorAttachment[], workspace
 export interface LaunchPreset {
   name: string;
   targetFile?: string;
+  /** Relative project directory from launch.json `cwd`. Empty means the workspace root. */
+  projectDir?: string;
   mode: FlutterRunMode;
   flavor: string;
   dartDefines: string[];
   toolArgs: string[];
   appArgs: string[];
   deviceId?: string;
+}
+
+/** launch.json `cwd` / `${workspaceFolder}` paths, relative to the workspace. `.` stays empty. */
+export function normalizeLaunchProjectDir(value: string): string {
+  const dir = value
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\$\{workspaceFolder\}\/?/i, '')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  if (!dir || dir === '.') return '';
+  return dir;
 }
 
 export function parseJsonc(text: string): unknown {
@@ -301,9 +334,11 @@ export function parseLaunchConfigurations(raw: unknown): LaunchPreset[] {
     }
     const strings = (value: unknown) =>
       Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string' && entry.trim() !== '') : [];
+    const projectDir = typeof config.cwd === 'string' ? normalizeLaunchProjectDir(config.cwd) : '';
     presets.push({
       name: config.name.trim(),
       ...(typeof config.program === 'string' ? { targetFile: config.program.replace(/\\/g, '/') } : {}),
+      ...(projectDir ? { projectDir } : {}),
       mode,
       flavor: typeof config.flavor === 'string' ? config.flavor.trim() : '',
       dartDefines: defines,
@@ -319,6 +354,8 @@ export interface FlutterRunRequest {
   deviceId: string;
   targetId: string;
   targetFile?: string;
+  /** Flutter project directory relative to the workspace. Set when a launch preset uses `cwd`. */
+  projectDir?: string;
   mode: FlutterRunMode;
   flavor: string;
   dartDefines: string;
@@ -349,11 +386,25 @@ export function runConfigFromLaunchPreset(
   targets: FlutterTargetOption[],
   fallback: { deviceId: string; targetId: string }
 ): FlutterRunRequest {
-  const normalizedProgram = preset.targetFile?.replace(/^\.\//, '').replace(/\\/g, '/');
+  const projectDir = preset.projectDir ? normalizeLaunchProjectDir(preset.projectDir) : '';
+  let targetFile = preset.targetFile?.replace(/^\.\//, '').replace(/\\/g, '/');
+  if (projectDir && targetFile?.startsWith(`${projectDir}/`)) {
+    targetFile = targetFile.slice(projectDir.length + 1);
+  }
+  if (projectDir && !targetFile) targetFile = 'lib/main.dart';
+
+  const matched = projectDir
+    ? targets.find((target) => target.projectDir === projectDir && target.targetFile === (targetFile || 'lib/main.dart'))
+    : undefined;
+  const targetId = projectDir
+    ? matched?.id ?? `${projectDir}::${targetFile || 'lib/main.dart'}`
+    : resolveTargetIdForProgram(preset.targetFile, targets, fallback.targetId);
+
   return {
     deviceId: fallback.deviceId,
-    targetId: resolveTargetIdForProgram(preset.targetFile, targets, fallback.targetId),
-    ...(normalizedProgram ? { targetFile: normalizedProgram } : {}),
+    targetId,
+    ...(targetFile ? { targetFile } : {}),
+    ...(projectDir ? { projectDir } : {}),
     mode: preset.mode,
     flavor: preset.flavor,
     dartDefines: preset.dartDefines.join(' '),
@@ -433,6 +484,10 @@ export function classifyFileChange(
 
   if (normalized.endsWith('.g.dart') || normalized.endsWith('.freezed.dart')) {
     return 'ignore';
+  }
+
+  if (isNativeSourcePath(normalized)) {
+    return 'full-restart';
   }
 
   if (
@@ -623,14 +678,50 @@ export function classifyFlutterLog(
   };
 }
 
+function isNativeSourcePath(normalized: string): boolean {
+  if (
+    normalized.includes('/build/') ||
+    normalized.includes('/.gradle/') ||
+    normalized.includes('/pods/') ||
+    normalized.includes('/ephemeral/') ||
+    normalized.includes('/.symlinks/')
+  ) {
+    return false;
+  }
+  const roots = ['android/', 'ios/', 'macos/', 'linux/', 'windows/', 'ohos/'];
+  const inNativeTree = roots.some((root) => normalized.startsWith(root) || normalized.includes(`/${root}`));
+  if (!inNativeTree) return false;
+  return /\.(kt|kts|java|swift|m|mm|h|cc|cpp|gradle|plist|storyboard|xib|xml|cmake)$/.test(normalized);
+}
+
+/** Cycles 1 → 1.5 → 2 → 1 for the debug text-scale extension. */
+export function nextTextScale(current: number): number {
+  const index = TEXT_SCALES.findIndex((value) => Math.abs(value - current) < 0.01);
+  const next = TEXT_SCALES[(index < 0 ? 0 : index + 1) % TEXT_SCALES.length];
+  return next ?? 1;
+}
+
+/** Workspace-relative path for a diagnostic `lib/foo.dart:12:3` file ref. */
+export function fileRefToWorkspacePath(projectDir: string, fileRef: string): string {
+  const file = fileRef.split(':')[0]?.replace(/\\/g, '/').replace(/^\.\//, '') ?? '';
+  if (!file) return '';
+  const project = projectDir.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!project || project === '.') return file;
+  return `${project}/${file}`;
+}
+
 /**
  * Formats a concise, actionable prompt so the user can send a Flutter
  * diagnostic or selected Widget straight into the Orca Agent conversation.
  */
 export function formatAgentFixPrompt(entry: FlutterLogEntry): string {
   const locationHint = entry.fileRef ? `\nLocation: ${entry.fileRef}` : '';
+  const followUp =
+    entry.category === 'Native'
+      ? 'This is a native change. Stop the app and run it again after editing.'
+      : 'Trigger a hot reload after editing.';
   return [
-    `Please fix this Flutter ${entry.category.toLowerCase()} in the current worktree and trigger a hot reload after editing:${locationHint}`,
+    `Please fix this Flutter ${entry.category.toLowerCase()} in the current worktree. ${followUp}${locationHint}`,
     '',
     '```text',
     entry.message,

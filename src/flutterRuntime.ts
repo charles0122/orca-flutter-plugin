@@ -302,6 +302,50 @@ export function buildFlutterCommandArgv(runtime: FlutterRuntime, flutterArgs: st
   return { bin: runtime.bin, args: [...runtime.argsPrefix, ...flutterArgs] };
 }
 
+/** `dart` next to the resolved Flutter, or `fvm dart` when the runtime is the FVM CLI. */
+export function dartCommandArgv(runtime: FlutterRuntime, dartArgs: string[]): { bin: string; args: string[] } {
+  const base = path.basename(runtime.bin);
+  if (runtime.source === 'fvm:cli' || base === 'fvm' || base === 'fvm.bat') {
+    return { bin: runtime.bin, args: ['dart', ...dartArgs] };
+  }
+  const dartName = process.platform === 'win32' ? 'dart.bat' : 'dart';
+  const sibling = path.join(path.dirname(runtime.bin), dartName);
+  if (pathExists(sibling)) return { bin: sibling, args: dartArgs };
+  return { bin: dartName, args: dartArgs };
+}
+
+export function readPinnedFlutterVersion(projectAbsDir: string, workspaceRoot: string): string | null {
+  const fvmRoot = findFvmProjectRoot(projectAbsDir, workspaceRoot) ?? findFvmProjectRoot(projectAbsDir);
+  return fvmRoot ? readFvmSdkVersion(fvmRoot) : null;
+}
+
+/** Flutter SDK `version` file beside `bin/flutter`. Empty when the binary is a bare PATH name. */
+export function readSdkVersionBesideFlutterBin(flutterBin: string): string | null {
+  if (!flutterBin || !flutterBin.includes(path.sep)) return null;
+  const sdkRoot = path.dirname(path.dirname(flutterBin));
+  try {
+    const version = fs.readFileSync(path.join(sdkRoot, 'version'), 'utf8').trim().split('\n')[0]?.trim();
+    return version || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Empty when there is no pin, or the run already goes through that FVM pin.
+ * Otherwise a short warning naming both versions.
+ */
+export function describeSdkMismatch(pinned: string | null, runtime: FlutterRuntime): string {
+  if (!pinned) return '';
+  if (runtime.source.startsWith('fvm:')) return '';
+  const running = readSdkVersionBesideFlutterBin(runtime.bin);
+  if (running && (running === pinned || running.startsWith(`${pinned}+`) || running.startsWith(`${pinned}-`))) {
+    return '';
+  }
+  if (running) return `Pinned Flutter ${pinned}, running ${running}`;
+  return `Pinned Flutter ${pinned}, running ${runtime.source}`;
+}
+
 export function formatFlutterCommand(runtime: FlutterRuntime, flutterArgs: string[]): string {
   const { bin, args } = buildFlutterCommandArgv(runtime, flutterArgs);
   return [bin, ...args].join(' ');

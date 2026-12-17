@@ -28,7 +28,9 @@ import {
   formatTargetLabel,
   getToolbarAvailability,
   launchPresetExtraArgs,
+  nextTextScale,
   resolveTargetIdForProgram,
+  runConfigFromLaunchPreset,
   usesLaunchPresetControls,
   type FlutterDeviceOption,
   type FlutterLogEntry,
@@ -71,6 +73,8 @@ const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
   textScale: 1.0,
   lastReloadMs: null,
   flutterSdkVersion: '',
+  sdkMismatch: '',
+  needsFullRestart: false,
 });
 
 const logsAtom = atom<FlutterLogEntry[]>('flutter-orca.logs', []);
@@ -343,6 +347,26 @@ export default function OrcaFlutterPanel() {
         params: { value: state.darkModeOverride ? 'Brightness.light' : 'Brightness.dark' },
       })
     ),
+    extension('bar-chart-3', 'Performance Overlay', 'perfOverlay', state.perfOverlay, () =>
+      runAction('perfOverlay', 'flutter.toggleExtension', {
+        extension: 'ext.flutter.showPerformanceOverlay',
+        params: { enabled: !state.perfOverlay },
+      })
+    ),
+    extension('layers', 'Text Scale', 'textScale', state.textScale !== 1, () => {
+      const value = nextTextScale(state.textScale);
+      return runAction('textScale', 'flutter.toggleExtension', {
+        extension: 'ext.flutter.textScaleFactor',
+        params: { value: String(value) },
+      });
+    }),
+    button('open-external', 'Open DevTools', {
+      variant: 'ghost',
+      tone: 'accent',
+      disabled: !state.wsUri || (state.status !== 'running' && state.status !== 'reloading'),
+      pendingKind: 'devtools',
+      onPress: () => runAction('devtools', 'flutter.openDevTools'),
+    }),
   ];
 
   const toolbar = (
@@ -370,7 +394,13 @@ export default function OrcaFlutterPanel() {
           </Text>
         ) : null}
         {state.flutterSdkVersion ? (
-          <Badge tone="neutral">Flutter {state.flutterSdkVersion}</Badge>
+          <Badge tone={state.sdkMismatch ? 'warning' : 'neutral'}>
+            {state.sdkMismatch || `Flutter ${state.flutterSdkVersion}`}
+          </Badge>
+        ) : null}
+        {state.needsFullRestart ? <Badge tone="warning">Full restart</Badge> : null}
+        {state.runningBranch && state.worktreeBranch && state.runningBranch !== state.worktreeBranch ? (
+          <Badge tone="warning">{`Device on ${state.runningBranch}`}</Badge>
         ) : null}
       </Row>
       <Row gap="xs" align="center">
@@ -394,10 +424,13 @@ export default function OrcaFlutterPanel() {
       tone="accent"
       onPress={async () => {
         const res = await callWorker('flutter.askAgent', { entry });
-        set(
-          noticeAtom,
-          res?.mode === 'terminal' ? 'Sent to the Orca terminal input' : 'No terminal session found'
-        );
+        const sent =
+          res?.mode === 'agent'
+            ? 'Sent to the Orca agent'
+            : res?.mode === 'terminal'
+              ? 'Pasted into the terminal'
+              : 'No agent session found';
+        set(noticeAtom, sent);
       }}
     />
   );
@@ -575,6 +608,10 @@ export default function OrcaFlutterPanel() {
           }
           const preset = presets.find((item) => item.name === name);
           if (!preset) return;
+          const next = runConfigFromLaunchPreset(preset, detectedTargets, {
+            deviceId: state.deviceId,
+            targetId: state.targetId,
+          });
           set(runConfigAtom, {
             mode: preset.mode,
             flavor: preset.flavor,
@@ -582,16 +619,15 @@ export default function OrcaFlutterPanel() {
             extraArgs: launchPresetExtraArgs(preset),
             preset: preset.name,
           });
-          const nextSession = { ...state, ...(preset.deviceId ? { deviceId: preset.deviceId } : {}) };
-          if (preset.targetFile) {
-            nextSession.targetId = resolveTargetIdForProgram(preset.targetFile, detectedTargets, state.targetId);
-          }
-          set(sessionAtom, nextSession);
+          set(sessionAtom, {
+            ...state,
+            deviceId: next.deviceId,
+            targetId: next.targetId,
+            ...(next.projectDir ? { projectDir: next.projectDir } : {}),
+            ...(next.targetFile ? { targetFile: next.targetFile } : {}),
+          });
           if (preset.deviceId) void callWorker('flutter.followDevice', { deviceId: preset.deviceId });
-          if (preset.targetFile) {
-            const targetId = resolveTargetIdForProgram(preset.targetFile, detectedTargets, state.targetId);
-            if (targetId !== state.targetId) void callWorker('flutter.selectTarget', { targetId });
-          }
+          if (next.targetId !== state.targetId) void callWorker('flutter.selectTarget', { targetId: next.targetId });
         }}
       />
     ) : null;

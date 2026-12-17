@@ -92,7 +92,7 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
     description:
       'VS Code-grade Debug Toolbar, Agentic Hot Reload, and Widget Inspector bridge for Flutter in Orca ADE.',
     engines: {
-      orca: '>=1.4.274',
+      orca: config.enableDartMcp ? '>=1.4.276' : '>=1.4.274',
     },
     execution: 'trusted-worker',
     pluginApi: 1,
@@ -104,6 +104,17 @@ export function generateOrcaPluginFiles(config: PluginConfig): GeneratedPluginFi
       { kind: 'notifications:show' },
     ],
     contributes: {
+      ...(config.enableDartMcp
+        ? {
+            mcpServers: [
+              {
+                name: 'dart',
+                command: 'dart',
+                args: ['mcp-server', '--force-roots-fallback'],
+              },
+            ],
+          }
+        : {}),
       panels: [
         {
           id: `${slug}-toolbar`,
@@ -1110,18 +1121,8 @@ export function formatAgentFixPrompt(entry: FlutterLogEntry): string {
 
   const mcpSnippet = config.enableDartMcp
     ? `
-## Dart MCP Server (Agentic Runtime Bridge)
-Add this to your Orca / Claude Code MCP config (requires Dart SDK 3.9+):
-\`\`\`json
-{
-  "mcpServers": {
-    "dart": {
-      "command": "dart",
-      "args": ["mcp-server", "--force-roots-fallback"]
-    }
-  }
-}
-\`\`\`
+## Dart MCP Server
+Installing and approving this plugin registers the official Dart MCP server under **Settings → MCP servers → From plugins** (\`dart mcp-server --force-roots-fallback\`). Requires Orca >= 1.4.276 and Dart SDK 3.9+. After install, enable it for the agents and workspaces that should call \`hot_reload\` and \`hot_restart\`. Disabling or uninstalling the plugin removes it.
 `
     : '';
 

@@ -18,8 +18,9 @@ VS Code-grade **Debug Toolbar**, **Agentic Auto Hot Reload / Hot Restart**, and 
 Run inside your cloned plugin folder while Orca is open:
 ```bash
 npm install
-npm run plugin:dev   # runs `orca plugin dev watch .` (auto hot-reloads plugin & streams logs)
+npm run plugin:dev   # drops FVM SDK symlinks, then `orca plugin dev watch .`
 ```
+Orca rejects any symlink inside a plugin folder. `fvm use` and `fvm flutter` in `demo/` recreate `demo/.fvm/flutter_sdk`; run Flutter from `PATH` instead, or the next reload fails with `symlink not allowed in plugin content`.
 
 ## Other Plugin Checks
 ```bash
@@ -30,15 +31,5 @@ npm run plugin:test
 npm run plugin:build
 ```
 
-## Optional: Enable Dart Official MCP Server
-Add to your Orca / agent MCP configuration (requires Dart 3.9+):
-```json
-{
-  "mcpServers": {
-    "dart": {
-      "command": "dart",
-      "args": ["mcp-server", "--force-roots-fallback"]
-    }
-  }
-}
-```
+## Dart MCP Server
+Installing and approving this plugin registers the official Dart MCP server on that Orca host. It shows up under **Settings → MCP servers → From plugins** as `dart` (`dart mcp-server --force-roots-fallback`). This needs Orca `>=1.4.276` and Dart SDK 3.9+ on the host. After install, turn the server on for the agents and workspaces that should call `hot_reload` and `hot_restart`. Disabling or uninstalling the plugin removes it.
