@@ -11,12 +11,16 @@ import {
   emulatorAttachments,
   formatTargetLabel,
   parseJsonc,
+  buildFlutterRunRequest,
   parseLaunchConfigurations,
   pickWorkspaceBranch,
   runSlotKey,
   splitDartDefines,
   hasDartMainFunction,
+  isDartEntrypointBasename,
   isFlutterPubspec,
+  mergeFlutterTargetLists,
+  buildFlutterTargetOption,
   parseDevicesJson,
   parseMachineLine,
   sortFlutterTargets,
@@ -99,6 +103,21 @@ test('nested Flutter pubspec & flavor entrypoint helpers behave cleanly', () => 
   assert.equal(hasDartMainFunction('void main() => runApp(App());'), true);
   assert.equal(hasDartMainFunction('Future<void> main(List<String> args) async {}'), true);
   assert.equal(hasDartMainFunction('class HomeWidget extends StatelessWidget {}'), false);
+  assert.equal(
+    hasDartMainFunction("@pragma('vm:entry-point')\nFuture<void> main() async { runApp(App()); }"),
+    true
+  );
+  assert.equal(isDartEntrypointBasename('main.dart'), true);
+  assert.equal(isDartEntrypointBasename('main_dev.dart'), true);
+  assert.equal(isDartEntrypointBasename('main.cn.dart'), true);
+  assert.equal(isDartEntrypointBasename('home_page.dart'), false);
+  assert.equal(
+    mergeFlutterTargetLists(
+      [buildFlutterTargetOption('.', 'lib/main.dart')],
+      [buildFlutterTargetOption('.', 'lib/main_dev.dart')]
+    ).length,
+    2
+  );
 
   assert.equal(formatTargetLabel('.', 'lib/main_dev.dart'), 'main_dev.dart');
   assert.equal(formatTargetLabel('apps/mobile', 'lib/main_prod.dart'), 'apps/mobile/main_prod.dart');
@@ -163,6 +182,22 @@ test('nested Flutter pubspec & flavor entrypoint helpers behave cleanly', () => 
   assert.equal(launch[0]?.name, 'Dev');
   assert.equal(launch[0]?.mode, 'profile');
   assert.deepEqual(launch[0]?.dartDefines, ['API=https://example.test']);
+
+  const runFromPreset = buildFlutterRunRequest({
+    presets: launch,
+    config: {
+      preset: 'Dev',
+      mode: 'debug',
+      flavor: '',
+      dartDefines: '',
+      extraArgs: '',
+    },
+    session: { deviceId: 'auto', targetId: '.::lib/main.dart' },
+    targets: [{ id: '.::lib/main_dev.dart', projectDir: '.', targetFile: 'lib/main_dev.dart', label: 'main_dev.dart' }],
+  });
+  assert.equal(runFromPreset.mode, 'profile');
+  assert.equal(runFromPreset.flavor, 'dev');
+  assert.equal(runFromPreset.targetFile, 'lib/main_dev.dart');
 });
 
 test('getToolbarAvailability keeps VS Code debug toolbar actions in lockstep with status', () => {

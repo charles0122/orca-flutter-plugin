@@ -26,6 +26,7 @@ function makeSession(overrides: Partial<FlutterSessionState> = {}): FlutterSessi
     darkModeOverride: false,
     textScale: 1.0,
     lastReloadMs: null,
+    flutterSdkVersion: '',
     ...overrides,
   };
 }
@@ -293,12 +294,14 @@ test('run settings keep one row and a valid launch preset value', async () => {
     }),
   });
   await t.press({ type: 'IconButton', label: 'Expand run settings' });
-  assert.equal(t.find({ type: 'Select', label: 'Mode' })?.props.labelHidden, true);
+  assert.equal(t.find({ type: 'Select', label: 'Mode' }), null);
+  assert.equal(t.find({ type: 'Select', label: 'Run Entry' }), null);
+  assert.equal(t.find({ type: 'Select', label: 'Target Device' })?.props.labelHidden, true);
   const launch = t.find({ type: 'Select', label: 'Launch' });
   const options = launch?.props.options as Array<{ label: string; value: string }>;
   assert.ok(options.every((option) => option.value.length > 0));
-  assert.equal(launch?.props.value, 'custom');
-  assert.equal(t.find({ type: 'Collapsible', title: 'Run options' })?.props.defaultOpen, false);
+  assert.equal(launch?.props.value, 'Dev');
+  assert.equal(t.find({ type: 'Collapsible', title: 'Run options' }), null);
   await t.unmount();
 });
 
@@ -351,6 +354,44 @@ test('Auto names the simulator Orca has attached', async () => {
   const options = select?.props.options as Array<{ label: string; value: string }>;
   assert.equal(options[0]?.label, 'Auto · iPhone 16');
   assert.equal(options[0]?.value, 'auto');
+  await t.unmount();
+});
+
+test('Run with launch.json uses the active preset instead of manual controls', async () => {
+  const t = await mount(panel, {
+    host: mockHost({
+      results: { 'workspace.readContext': null },
+      requests: {
+        'flutter.getState': () => ({
+          session: makeSession(),
+          logs: [],
+          devices: [{ id: 'ios', label: 'iPhone 17' }],
+          targets: [{ id: '.::lib/main_dev.dart', projectDir: '.', targetFile: 'lib/main_dev.dart', label: 'main_dev.dart' }],
+          launchPresets: [
+            {
+              name: 'Dev',
+              targetFile: 'lib/main_dev.dart',
+              mode: 'profile',
+              flavor: 'dev',
+              dartDefines: ['API=https://example.test'],
+              toolArgs: ['--verbose'],
+              appArgs: ['--demo'],
+              deviceId: 'ios',
+            },
+          ],
+        }),
+        'flutter.run': () => ({ ok: true, session: makeSession({ status: 'starting' }), logs: [], devices: [], targets: [] }),
+      },
+    }),
+  });
+  await t.press({ type: 'IconButton', label: 'Run' });
+  const launched = (t.host.callsOf('plugin.request') as Array<{ name: string; input: Record<string, unknown> }>).find(
+    (call) => call.name === 'flutter.run'
+  );
+  assert.equal(launched?.input.mode, 'profile');
+  assert.equal(launched?.input.flavor, 'dev');
+  assert.equal(launched?.input.deviceId, 'ios');
+  assert.equal(launched?.input.targetFile, 'lib/main_dev.dart');
   await t.unmount();
 });
 

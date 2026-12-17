@@ -24,8 +24,12 @@ import {
   type Tone,
 } from 'orca';
 import {
+  buildFlutterRunRequest,
   formatTargetLabel,
   getToolbarAvailability,
+  launchPresetExtraArgs,
+  resolveTargetIdForProgram,
+  usesLaunchPresetControls,
   type FlutterDeviceOption,
   type FlutterLogEntry,
   type FlutterRunMode,
@@ -66,6 +70,7 @@ const sessionAtom = atom<FlutterSessionState>('flutter-orca.session', {
   darkModeOverride: false,
   textScale: 1.0,
   lastReloadMs: null,
+  flutterSdkVersion: '',
 });
 
 const logsAtom = atom<FlutterLogEntry[]>('flutter-orca.logs', []);
@@ -114,7 +119,35 @@ function applyWorkerPayload(res?: WorkerPayload | null) {
   if (Array.isArray(res.logs)) set(logsAtom, res.logs);
   if (Array.isArray(res.devices) && res.devices.length > 0) set(devicesAtom, res.devices);
   if (Array.isArray(res.targets)) set(targetsAtom, res.targets);
-  if (Array.isArray(res.launchPresets)) set(presetsAtom, res.launchPresets);
+  if (Array.isArray(res.launchPresets)) {
+    set(presetsAtom, res.launchPresets);
+    if (res.launchPresets.length > 0) {
+      const config = read(runConfigAtom);
+      const presetStillValid =
+        config.preset && config.preset !== 'custom' && res.launchPresets.some((item) => item.name === config.preset);
+      if (!presetStillValid) {
+        const first = res.launchPresets[0];
+        const session = read(sessionAtom);
+        const targets = read(targetsAtom);
+        set(runConfigAtom, {
+          mode: first.mode,
+          flavor: first.flavor,
+          dartDefines: first.dartDefines.join(' '),
+          extraArgs: launchPresetExtraArgs(first),
+          preset: first.name,
+        });
+        if (first.deviceId) {
+          set(sessionAtom, { ...session, deviceId: first.deviceId });
+        }
+        if (first.targetFile) {
+          const targetId = resolveTargetIdForProgram(first.targetFile, targets, session.targetId);
+          if (targetId !== session.targetId) {
+            set(sessionAtom, { ...read(sessionAtom), targetId });
+          }
+        }
+      }
+    }
+  }
 }
 
 async function callWorker(action: string, params: Record<string, unknown> = {}) {
@@ -256,15 +289,15 @@ export default function OrcaFlutterPanel() {
       tone: 'accent',
       disabled: !avail.canRun,
       pendingKind: 'run',
-      onPress: () =>
-        runAction('run', 'flutter.run', {
-          deviceId: state.deviceId,
-          targetId: state.targetId,
-          mode: config.mode,
-          flavor: config.flavor,
-          dartDefines: config.dartDefines,
-          extraArgs: config.extraArgs,
-        }),
+      onPress: () => {
+        const runPayload = buildFlutterRunRequest({
+          presets,
+          config,
+          session: { deviceId: state.deviceId, targetId: state.targetId },
+          targets: detectedTargets,
+        });
+        return runAction('run', 'flutter.run', runPayload);
+      },
     }),
     button('stop', 'Stop', {
       variant: 'solid',
@@ -335,6 +368,9 @@ export default function OrcaFlutterPanel() {
           <Text size="xs" muted truncate>
             {branchLabel}
           </Text>
+        ) : null}
+        {state.flutterSdkVersion ? (
+          <Badge tone="neutral">Flutter {state.flutterSdkVersion}</Badge>
         ) : null}
       </Row>
       <Row gap="xs" align="center">
@@ -520,41 +556,41 @@ export default function OrcaFlutterPanel() {
       }
     />
   );
+  const launchDriven = usesLaunchPresetControls(presets, config.preset);
   const presetSelect =
     presets.length > 0 ? (
       <Select
         label="Launch"
         labelHidden
-        value={config.preset || 'custom'}
+        value={config.preset || presets[0]?.name || 'custom'}
         options={[
-          { label: 'Custom', value: 'custom' },
           ...presets.map((preset) => ({ label: preset.name, value: preset.name })),
+          { label: 'Custom', value: 'custom' },
         ]}
         disabled={!avail.canEditConfig}
         onChange={(name: string) => {
-          const preset = presets.find((item) => item.name === name);
-          if (!preset) {
-            set(runConfigAtom, { ...config, preset: '' });
+          if (name === 'custom') {
+            set(runConfigAtom, { ...config, preset: 'custom' });
             return;
           }
-          const extra = [...preset.toolArgs, ...(preset.appArgs.length > 0 ? ['--', ...preset.appArgs] : [])].join(' ');
+          const preset = presets.find((item) => item.name === name);
+          if (!preset) return;
           set(runConfigAtom, {
             mode: preset.mode,
             flavor: preset.flavor,
             dartDefines: preset.dartDefines.join(' '),
-            extraArgs: extra,
+            extraArgs: launchPresetExtraArgs(preset),
             preset: preset.name,
           });
-          if (preset.deviceId) {
-            set(sessionAtom, { ...state, deviceId: preset.deviceId });
-            void callWorker('flutter.followDevice', { deviceId: preset.deviceId });
-          }
+          const nextSession = { ...state, ...(preset.deviceId ? { deviceId: preset.deviceId } : {}) };
           if (preset.targetFile) {
-            const normalized = preset.targetFile.replace(/^\.\//, '');
-            const match = detectedTargets.find(
-              (target) => target.targetFile === normalized || target.id.endsWith(`::${normalized}`)
-            );
-            if (match) void callWorker('flutter.selectTarget', { targetId: match.id });
+            nextSession.targetId = resolveTargetIdForProgram(preset.targetFile, detectedTargets, state.targetId);
+          }
+          set(sessionAtom, nextSession);
+          if (preset.deviceId) void callWorker('flutter.followDevice', { deviceId: preset.deviceId });
+          if (preset.targetFile) {
+            const targetId = resolveTargetIdForProgram(preset.targetFile, detectedTargets, state.targetId);
+            if (targetId !== state.targetId) void callWorker('flutter.selectTarget', { targetId });
           }
         }}
       />
@@ -593,24 +629,34 @@ export default function OrcaFlutterPanel() {
   const settingsPanel = (
     <Stack gap="xs">
       <Row gap="xs" align="center" wrap>
-        {targetOptions.length > 1 ? (
-          targetSelect
+        {launchDriven ? (
+          <>
+            {presetSelect}
+            {deviceSelect}
+          </>
         ) : (
-          <Text size="xs" muted truncate>
-            {targetOptions[0]?.label || state.targetFile}
-          </Text>
+          <>
+            {targetOptions.length > 1 ? (
+              targetSelect
+            ) : (
+              <Text size="xs" muted truncate>
+                {targetOptions[0]?.label || state.targetFile}
+              </Text>
+            )}
+            {deviceSelect}
+            {modeSelect}
+            {presetSelect}
+          </>
         )}
-        {deviceSelect}
-        {modeSelect}
-        {presetSelect}
       </Row>
-      {ui.has('Collapsible') ? (
-        <Collapsible title="Run options" defaultOpen={false}>
-          {runOptions}
-        </Collapsible>
-      ) : (
-        runOptions
-      )}
+      {!launchDriven &&
+        (ui.has('Collapsible') ? (
+          <Collapsible title="Run options" defaultOpen={false}>
+            {runOptions}
+          </Collapsible>
+        ) : (
+          runOptions
+        ))}
     </Stack>
   );
 

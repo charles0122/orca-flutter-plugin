@@ -69,6 +69,8 @@ export interface FlutterSessionState {
   darkModeOverride: boolean;
   textScale: number;
   lastReloadMs: number | null;
+  /** FVM-pinned Flutter version for the current run entry; empty when not using FVM. */
+  flutterSdkVersion: string;
 }
 
 export interface MachineEvent {
@@ -86,8 +88,48 @@ export function isFlutterPubspec(pubspecContent: string): boolean {
   return /(?:sdk:\s*flutter|^\s*flutter\s*:)/m.test(pubspecContent);
 }
 
+/** Strip comments before lightweight `main` heuristics (not a full Dart lexer). */
+export function stripDartCommentsForScan(dartSource: string): string {
+  return dartSource.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+}
+
+/** File names Flutter / flavor projects typically use as entrypoints. */
+export function isDartEntrypointBasename(fileName: string): boolean {
+  const base = fileName.toLowerCase();
+  if (base === 'main.dart') return true;
+  // main_dev.dart, main-prod.dart, main.cn.dart, etc.
+  return /^main([._-][a-z0-9_-]+)+\.dart$/i.test(fileName);
+}
+
 export function hasDartMainFunction(dartSource: string): boolean {
-  return /^(?:(?:Future\s*<\s*void\s*>|void|dynamic)\s+)?main\s*\(/m.test(dartSource);
+  const stripped = stripDartCommentsForScan(dartSource);
+  return /(?:^|\n)\s*(?:@[\w.]+(?:\([^)]*\))?\s*)*(?:Future\s*<[^>]+>\s+|(?:void|dynamic|Never)\s+)?main\s*\(/m.test(
+    stripped
+  );
+}
+
+export function buildFlutterTargetOption(projectDirRel: string, targetFile: string): FlutterTargetOption {
+  const normalizedFile = targetFile.replace(/\\/g, '/');
+  return {
+    id: `${projectDirRel}::${normalizedFile}`,
+    projectDir: projectDirRel,
+    targetFile: normalizedFile,
+    label: formatTargetLabel(projectDirRel, normalizedFile),
+  };
+}
+
+/** Dedupe targets by id while preserving first occurrence order. */
+export function mergeFlutterTargetLists(...groups: FlutterTargetOption[][]): FlutterTargetOption[] {
+  const seen = new Set<string>();
+  const merged: FlutterTargetOption[] = [];
+  for (const group of groups) {
+    for (const target of group) {
+      if (seen.has(target.id)) continue;
+      seen.add(target.id);
+      merged.push(target);
+    }
+  }
+  return merged;
 }
 
 export function formatTargetLabel(projectDir: string, targetFile: string): string {
@@ -271,6 +313,77 @@ export function parseLaunchConfigurations(raw: unknown): LaunchPreset[] {
     });
   }
   return presets;
+}
+
+export interface FlutterRunRequest {
+  deviceId: string;
+  targetId: string;
+  targetFile?: string;
+  mode: FlutterRunMode;
+  flavor: string;
+  dartDefines: string;
+  extraArgs: string;
+}
+
+export function resolveTargetIdForProgram(
+  program: string | undefined,
+  targets: FlutterTargetOption[],
+  fallbackTargetId: string
+): string {
+  if (!program?.trim()) return fallbackTargetId;
+  const normalized = program.trim().replace(/^\.\//, '').replace(/\\/g, '/');
+  const match = targets.find(
+    (target) => target.targetFile === normalized || target.id.endsWith(`::${normalized}`)
+  );
+  return match?.id ?? fallbackTargetId;
+}
+
+export function launchPresetExtraArgs(preset: LaunchPreset): string {
+  const parts = [...preset.toolArgs];
+  if (preset.appArgs.length > 0) parts.push('--', ...preset.appArgs);
+  return parts.join(' ');
+}
+
+export function runConfigFromLaunchPreset(
+  preset: LaunchPreset,
+  targets: FlutterTargetOption[],
+  fallback: { deviceId: string; targetId: string }
+): FlutterRunRequest {
+  const normalizedProgram = preset.targetFile?.replace(/^\.\//, '').replace(/\\/g, '/');
+  return {
+    deviceId: fallback.deviceId,
+    targetId: resolveTargetIdForProgram(preset.targetFile, targets, fallback.targetId),
+    ...(normalizedProgram ? { targetFile: normalizedProgram } : {}),
+    mode: preset.mode,
+    flavor: preset.flavor,
+    dartDefines: preset.dartDefines.join(' '),
+    extraArgs: launchPresetExtraArgs(preset),
+  };
+}
+
+/** When VS Code launch.json presets exist, manual entry/mode rows stay hidden unless preset is `custom`. */
+export function usesLaunchPresetControls(presets: LaunchPreset[], presetName: string): boolean {
+  return presets.length > 0 && presetName !== 'custom';
+}
+
+export function buildFlutterRunRequest(input: {
+  presets: LaunchPreset[];
+  config: { mode: FlutterRunMode; flavor: string; dartDefines: string; extraArgs: string; preset: string };
+  session: { deviceId: string; targetId: string };
+  targets: FlutterTargetOption[];
+}): FlutterRunRequest {
+  const manual: FlutterRunRequest = {
+    deviceId: input.session.deviceId,
+    targetId: input.session.targetId,
+    mode: input.config.mode,
+    flavor: input.config.flavor,
+    dartDefines: input.config.dartDefines,
+    extraArgs: input.config.extraArgs,
+  };
+  if (!usesLaunchPresetControls(input.presets, input.config.preset)) return manual;
+  const preset = input.presets.find((item) => item.name === input.config.preset);
+  if (!preset) return manual;
+  return runConfigFromLaunchPreset(preset, input.targets, input.session);
 }
 
 /**

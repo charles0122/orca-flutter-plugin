@@ -11,16 +11,12 @@ import {
   classifyFlutterLog,
   emulatorAttachments,
   formatAgentFixPrompt,
-  formatTargetLabel,
-  hasDartMainFunction,
-  isFlutterPubspec,
   parseDevicesJson,
   parseJsonc,
   parseLaunchConfigurations,
   pickWorkspaceBranch,
   parseMachineLine,
   runSlotKey,
-  sortFlutterTargets,
   splitArgs,
   splitDartDefines,
   type FlutterDeviceOption,
@@ -31,6 +27,14 @@ import {
   type FlutterTargetOption,
   type LaunchPreset,
 } from './flutterMachine';
+import { discoverFlutterTargets } from './flutterDiscovery';
+import {
+  buildFlutterCommandArgv,
+  formatFlutterCommand,
+  formatFlutterSdkLabel,
+  queryFvmApiProject,
+  resolveFlutterRuntimeAsync,
+} from './flutterRuntime';
 
 interface OrcaWorkspaceContext {
   workspaceId?: string;
@@ -57,7 +61,6 @@ interface OrcaWorkerContext {
   };
 }
 
-import os from 'node:os';
 
 let rpcSeq = 1;
 
@@ -143,6 +146,7 @@ const session: FlutterSessionState = {
   darkModeOverride: false,
   textScale: 1.0,
   lastReloadMs: null,
+  flutterSdkVersion: '',
 };
 
 let logs: FlutterLogEntry[] = [];
@@ -232,40 +236,6 @@ function sendRpc(slot: RunSlot, methodPayload: Record<string, unknown>) {
   return true;
 }
 
-function resolveFlutterRuntime(projectAbsDir: string, workspaceRoot: string): {
-  bin: string;
-  env: NodeJS.ProcessEnv;
-} {
-  const home = os.homedir();
-  const candidates = [
-    path.join(projectAbsDir, '.fvm', 'flutter_sdk', 'bin', 'flutter'),
-    path.join(workspaceRoot, '.fvm', 'flutter_sdk', 'bin', 'flutter'),
-    process.env.FLUTTER_ROOT ? path.join(process.env.FLUTTER_ROOT, 'bin', 'flutter') : '',
-    path.join(home, 'fvm', 'default', 'bin', 'flutter'),
-    path.join(home, 'flutter', 'bin', 'flutter'),
-    path.join(home, 'development', 'flutter', 'bin', 'flutter'),
-    '/opt/homebrew/bin/flutter',
-    '/usr/local/bin/flutter',
-  ].filter(Boolean);
-
-  const foundBin = candidates.find((candidate) => fs.existsSync(candidate));
-  const extraDirs = [
-    foundBin ? path.dirname(foundBin) : '',
-    path.join(home, '.pub-cache', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-  ].filter(Boolean);
-  const currentPath = process.env.PATH || '';
-  const mergedPath = [...new Set([...extraDirs, ...currentPath.split(path.delimiter).filter(Boolean)])].join(
-    path.delimiter
-  );
-
-  return {
-    bin: foundBin || 'flutter',
-    env: { ...process.env, PATH: mergedPath },
-  };
-}
-
 function readGitBranch(root: string): Promise<string> {
   return new Promise((resolve) => {
     execFile('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: root, timeout: 2000 }, (err, stdout) => {
@@ -320,124 +290,6 @@ async function resolveWorkspacePath(
   return { root, rootSource, branch, workspaceId, terminalId };
 }
 
-const IGNORED_WORKSPACE_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '.dart_tool',
-  'build',
-  'ios',
-  'android',
-  'macos',
-  'linux',
-  'windows',
-  'web',
-  '.symlinks',
-  '.fvm',
-  '.orca',
-  'dist',
-]);
-
-function collectDartEntrypoints(projectAbsDir: string, projectDirRel: string): FlutterTargetOption[] {
-  const libDir = path.join(projectAbsDir, 'lib');
-  if (!fs.existsSync(libDir)) return [];
-
-  const found: FlutterTargetOption[] = [];
-  const walkLib = (dir: string, depth: number) => {
-    if (depth > 3) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walkLib(fullPath, depth + 1);
-      } else if (
-        entry.isFile() &&
-        entry.name.endsWith('.dart') &&
-        !entry.name.endsWith('.g.dart') &&
-        !entry.name.endsWith('.freezed.dart')
-      ) {
-        let isEntry = entry.name === 'main.dart' || /^main_[a-z0-9_]+\.dart$/i.test(entry.name);
-        if (!isEntry) {
-          try {
-            const source = fs.readFileSync(fullPath, 'utf8');
-            isEntry = hasDartMainFunction(source);
-          } catch {
-            isEntry = false;
-          }
-        }
-        if (isEntry) {
-          const targetFile = path.relative(projectAbsDir, fullPath).replace(/\\/g, '/');
-          found.push({
-            id: `${projectDirRel}::${targetFile}`,
-            projectDir: projectDirRel,
-            targetFile,
-            label: formatTargetLabel(projectDirRel, targetFile),
-          });
-        }
-      }
-    }
-  };
-
-  walkLib(libDir, 0);
-  return found;
-}
-
-function discoverFlutterTargets(workspaceRoot: string): FlutterTargetOption[] {
-  const flutterDirs: string[] = [];
-
-  const walkWorkspace = (dir: string, depth: number) => {
-    if (depth > 4) return;
-    const pubspecPath = path.join(dir, 'pubspec.yaml');
-    if (fs.existsSync(pubspecPath)) {
-      try {
-        const pubspecContent = fs.readFileSync(pubspecPath, 'utf8');
-        if (isFlutterPubspec(pubspecContent)) {
-          flutterDirs.push(dir);
-        }
-      } catch {
-        // Ignore unreadable pubspec.yaml
-      }
-    }
-
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (entry.name.startsWith('.') || IGNORED_WORKSPACE_DIRS.has(entry.name)) continue;
-      walkWorkspace(path.join(dir, entry.name), depth + 1);
-    }
-  };
-
-  walkWorkspace(workspaceRoot, 0);
-
-  const discovered: FlutterTargetOption[] = [];
-  for (const projectAbsDir of flutterDirs) {
-    const relDir = path.relative(workspaceRoot, projectAbsDir).replace(/\\/g, '/') || '.';
-    const entries = collectDartEntrypoints(projectAbsDir, relDir);
-    if (entries.length > 0) {
-      discovered.push(...entries);
-    } else {
-      discovered.push({
-        id: `${relDir}::lib/main.dart`,
-        projectDir: relDir,
-        targetFile: 'lib/main.dart',
-        label: formatTargetLabel(relDir, 'lib/main.dart'),
-      });
-    }
-  }
-
-  return sortFlutterTargets(discovered);
-}
-
 function syncSelectedTarget(discovered: FlutterTargetOption[], requestedId?: unknown) {
   targets = discovered;
   if (discovered.length === 0) return null;
@@ -449,10 +301,17 @@ function syncSelectedTarget(discovered: FlutterTargetOption[], requestedId?: unk
   return matched;
 }
 
-function listFlutterDevices(cwd: string, workspaceRoot: string): Promise<FlutterDeviceOption[]> {
-  const runtime = resolveFlutterRuntime(cwd, workspaceRoot);
+async function syncFlutterSdkVersion(workspaceRoot: string) {
+  const projectAbsDir = path.resolve(workspaceRoot, session.projectDir || '.');
+  const api = await queryFvmApiProject(projectAbsDir);
+  session.flutterSdkVersion = formatFlutterSdkLabel(api) || '';
+}
+
+async function listFlutterDevices(cwd: string, workspaceRoot: string): Promise<FlutterDeviceOption[]> {
+  const runtime = await resolveFlutterRuntimeAsync(cwd, workspaceRoot);
   return new Promise((resolve) => {
-    execFile(runtime.bin, ['devices', '--machine'], { cwd, env: runtime.env, timeout: 8000 }, (err, stdout) => {
+    const devicesCmd = buildFlutterCommandArgv(runtime, ['devices', '--machine']);
+    execFile(devicesCmd.bin, devicesCmd.args, { cwd, env: runtime.env, timeout: 8000 }, (err, stdout) => {
       if (err || !stdout) {
         resolve([]);
         return;
@@ -532,9 +391,10 @@ function loadProjectDetails(orca: OrcaWorkerContext, root: string, gen: number) 
     void (async () => {
     if (gen !== refreshGen) return;
     try {
-      const selected = syncSelectedTarget(discoverFlutterTargets(root));
-      if (gen !== refreshGen) return;
       launchPresets = readLaunchPresets(root);
+      const selected = syncSelectedTarget(discoverFlutterTargets(root, launchPresets));
+      await syncFlutterSdkVersion(root);
+      if (gen !== refreshGen) return;
       const attached = await readActiveEmulator(root);
       if (gen !== refreshGen) return;
       if (session.deviceId === 'auto') applyFollowedDevice('auto', attached);
@@ -580,7 +440,8 @@ export default function activate(orca: OrcaWorkerContext) {
   orca.panels.handle('flutter.selectTarget', async (payload) => {
     try {
       const { root } = await resolveWorkspacePath(orca);
-      syncSelectedTarget(discoverFlutterTargets(root), payload?.targetId);
+      syncSelectedTarget(discoverFlutterTargets(root, launchPresets), payload?.targetId);
+      await syncFlutterSdkVersion(root);
     } catch {
       // Ignore lookup errors
     }
@@ -606,9 +467,11 @@ export default function activate(orca: OrcaWorkerContext) {
     const choice = typeof payload?.deviceId === 'string' && payload.deviceId ? payload.deviceId : session.deviceId;
     const attached = choice === 'auto' ? await readActiveEmulator(root) : lastAttachmentUdid;
     const target = runSlotKey(choice, attached || null);
-    const selected = syncSelectedTarget(discoverFlutterTargets(root), payload?.targetId);
+    const selected = syncSelectedTarget(discoverFlutterTargets(root, launchPresets), payload?.targetId);
     const projectDir = selected?.projectDir || session.projectDir || '.';
-    const targetFile = selected?.targetFile || session.targetFile || 'lib/main.dart';
+    const payloadTarget =
+      typeof payload?.targetFile === 'string' ? payload.targetFile.trim().replace(/\\/g, '/') : '';
+    const targetFile = payloadTarget || selected?.targetFile || session.targetFile || 'lib/main.dart';
     const projectAbsDir = path.resolve(root, projectDir);
     const mode: FlutterRunMode = payload?.mode === 'profile' || payload?.mode === 'release' ? payload.mode : 'debug';
 
@@ -657,7 +520,7 @@ export default function activate(orca: OrcaWorkerContext) {
     const splitAt = extra.indexOf('--');
     const toolArgs = splitAt < 0 ? extra : extra.slice(0, splitAt);
     const appArgs = splitAt < 0 ? [] : extra.slice(splitAt + 1);
-    const runtime = resolveFlutterRuntime(projectAbsDir, root);
+    const runtime = await resolveFlutterRuntimeAsync(projectAbsDir, root);
     const runArgs = buildFlutterRunArgs(target.flutterDeviceId, targetFile, {
       mode,
       flavor: typeof payload?.flavor === 'string' ? payload.flavor : '',
@@ -671,14 +534,15 @@ export default function activate(orca: OrcaWorkerContext) {
     pushLog(
       slot,
       classifyFlutterLog(
-        `[start] cwd=${projectAbsDir} (${rootSource}) | cmd=${runtime.bin} ${runArgs.join(' ')}`,
+        `[start] cwd=${projectAbsDir} (${rootSource}) | fvm=${runtime.source} | cmd=${formatFlutterCommand(runtime, runArgs)}`,
         nowTime(),
         makeLogId('start'),
         { defaultCategory: 'Launch' }
       )
     );
 
-    const proc = spawn(runtime.bin, runArgs, {
+    const launchCmd = buildFlutterCommandArgv(runtime, runArgs);
+    const proc = spawn(launchCmd.bin, launchCmd.args, {
       cwd: projectAbsDir,
       env: runtime.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -787,12 +651,12 @@ export default function activate(orca: OrcaWorkerContext) {
       if (slot.process !== proc) return;
       slot.status = 'error';
       slot.appId = null;
-      slot.statusMessage = `Failed to spawn "${runtime.bin}": ${err.message}`;
+      slot.statusMessage = `Failed to spawn "${formatFlutterCommand(runtime, runArgs)}": ${err.message}`;
       slot.process = null;
       pushLog(
         slot,
         classifyFlutterLog(
-          `Error: Failed to spawn "${runtime.bin}" (${err.message}). Check PATH / FLUTTER_ROOT / FVM.`,
+          `Error: Failed to spawn "${formatFlutterCommand(runtime, runArgs)}" (${err.message}). Check PATH / FLUTTER_ROOT / FVM.`,
           nowTime(),
           makeLogId('spawn'),
           { forceError: true, defaultCategory: 'Flutter CLI' }
